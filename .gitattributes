@@ -1,0 +1,12 @@
+/maps/** export-ignore
+/settings.json export-ignore
+/settings.tmp export-ignore
+*.pdf export-ignore
+*.jpg export-ignore
+*.jpeg export-ignore
+*.png export-ignore
+/icon.png -export-ignore
+*.webp export-ignore
+/test_*.py export-ignore
+/.gitignore export-ignore
+/.gitattributes export-ignore

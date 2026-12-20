@@ -1,0 +1,30 @@
+{
+  "id": "sleeping-gods",
+  "version": "26.12.20001",
+  "repo": "Parafactor-Board/sleeping-gods",
+  "name": {"hu": "Szunnyadó istenek", "en": "Sleeping Gods"},
+  "description": {
+    "hu": "Útitárs saját térképekhez és magyar történetkötethez. Az atlaszt és a történeteket a saját szkenneléseidből töltheted be.",
+    "en": "Companion for your own maps and Hungarian storybook. Import both from your own scans."
+  },
+  "icon": "icon.png",
+  "status": "library.py",
+  "actions": [
+    {
+      "id": "atlas",
+      "label": {"hu": "Útitárs", "en": "Companion"},
+      "run": "atlas.py",
+      "default": true
+    },
+    {
+      "id": "generate",
+      "label": {"hu": "Térképek kezelése", "en": "Manage maps"},
+      "run": "map_editor.py"
+    },
+    {
+      "id": "stories",
+      "label": {"hu": "Történetkötet feldolgozása", "en": "Process storybook"},
+      "run": "story_editor.py"
+    }
+  ]
+}
