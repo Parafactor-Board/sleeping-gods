@@ -42,11 +42,15 @@ def parts(body):
 
 
 def condition(body):
-    """Ask for the physical quest card before showing any conditional opening text."""
+    """Stop at the first conditional instruction, never borrowing a later choice's link."""
     if not re.match(r"(?:Amennyiben|Ha)\b", body, re.I):
         return None
     link = LINK.search(body, 0, 300)
     if link:
+        prefix = body[:link.start()]
+        if (CHOICE.search(prefix) or TRIAL.search(prefix) or SUMMARY in prefix
+                or re.search(r"[.!?]\s+|\b(?:amennyiben|ha)\b", prefix[1:], re.I)):
+            return None
         tail = re.match(r"\s*-\w+[.,]?", body[link.end():])
         end = link.end() + (tail.end() if tail else 0)
         return body[:end], body[end:].lstrip(". \n")
@@ -68,11 +72,29 @@ def spoken(body):
     for line in body.splitlines():
         if line.startswith(SUMMARY):
             continue
-        if LINK.search(line) or TRIAL.match(line) or line.lower().startswith("kudarc"):
+        if TRIAL.match(line) or line.lower().startswith("kudarc"):
+            break
+        link = LINK.search(line)
+        if link:
+            # OCR can join a complete sentence and the following page instruction.
+            before = line[:link.start()].rstrip(" (")
+            if before.endswith((".", "!", "?", "…")):
+                lines.append(before)
             break
         lines.append(line)
     # The speech engine needs line starts to distinguish dialogue from punctuation.
     return "\n".join(lines).strip()
+
+
+def spoken_rule(rule):
+    """Read a section ID as a reference rather than a decimal, date or sentence break."""
+    def reference(match):
+        number = match[1]
+        if number[:1].isalpha():
+            number = number[0] + " " + number[1:]
+        return match[0][:match.start(1)-match.start()] + number.replace(".", " pont ")
+
+    return LINK.sub(reference, " ".join(rule.split()))
 
 
 def summary(body):
@@ -204,6 +226,12 @@ class Book:
                 CREATE TABLE IF NOT EXISTS credits (story TEXT PRIMARY KEY, author TEXT);
                 CREATE TABLE IF NOT EXISTS locations (
                     map TEXT, id TEXT, x REAL, y REAL, PRIMARY KEY(map,id));
+                CREATE TABLE IF NOT EXISTS campaigns (
+                    id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL,
+                    updated TEXT NOT NULL, snapshot TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS campaign_log (
+                    campaign INTEGER NOT NULL, revision INTEGER NOT NULL, stamp TEXT NOT NULL,
+                    section TEXT, entry TEXT NOT NULL, PRIMARY KEY(campaign, revision));
             """)
             yield db
 
@@ -306,6 +334,12 @@ class Book:
     def pin(self, path, key, x, y):
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO locations VALUES(?,?,?,?)", (str(path), key, x, y))
+
+    def locate(self, key):
+        if not self.path.exists():
+            return []
+        with self.connect() as db:
+            return db.execute("SELECT map,x,y FROM locations WHERE id=?", (key,)).fetchall()
 
     def pins(self, path):
         if not self.path.exists():

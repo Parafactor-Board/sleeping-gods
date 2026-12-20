@@ -8,5 +8,6 @@
 /icon.png -export-ignore
 *.webp export-ignore
 /test_*.py export-ignore
+/TODO.md export-ignore
 /.gitignore export-ignore
 /.gitattributes export-ignore

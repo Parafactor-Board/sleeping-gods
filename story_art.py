@@ -141,6 +141,57 @@ def horizon():
     return Image.fromarray((np.asarray(image) + grain).clip(0, 255).astype("uint8"))
 
 
+@lru_cache(maxsize=1)
+def forest_trail():
+    """A sunlit clearing framed by layers of trees, in the atlas's cut-paper style."""
+    rng = Random(81)
+    image = Image.new("RGB", (1600, 800), "#ffe6a1")
+    d = ImageDraw.Draw(image, "RGBA")
+    for radius in range(710, 0, -10):
+        d.ellipse((1170-radius, 340-radius, 1170+radius, 340+radius), fill=(255, 251, 181, 6))
+
+    for layer, (ink, light, base) in enumerate((
+            ("#d0c979", "#e3db86", 490), ("#91aa69", "#b4c665", 520),
+            ("#477d5a", "#719653", 558), ("#205449", "#347153", 630),
+            ("#103a38", "#1d5141", 770))):
+        d.polygon([(0, 800), *((x, base - abs(x-1170)*.11 + 12*sin(x/89 + layer))
+                                for x in range(0, 1601, 8)), (1600, 800)], fill=ink)
+        for x in range(0, 1600, 35 + 24*layer):
+            x += rng.randrange(-17, 18)
+            if abs(x-1170) < 36 + layer*69:
+                continue
+            y = base - abs(x-1170)*.11 + rng.randrange(15, 55)
+            w = rng.randrange(5, 12) + layer*layer*3
+            lean = rng.randrange(-65, 66)
+            d.polygon([(x-w, y), (x-w*.45, y-100), (x+lean, 0),
+                       (x+lean+w*.48, 0), (x+w*.53, y-80), (x+w, y)], fill=ink)
+            for sign in (-1, 1):
+                tip = x+lean+sign*(65+layer*25)
+                top = rng.randrange(85, 245) - layer*20
+                d.polygon([(x+lean*.55, top+170), (tip, top), (x+lean*.55+w*.44, top+116)], fill=ink)
+                for _ in range(28):
+                    u, v = rng.gauss(tip, 52), rng.gauss(top, 32)
+                    size = rng.randrange(9, 28) + layer*3
+                    d.ellipse((u-size, v-size*.68, u+size, v+size*.68), fill=rng.choice((ink, ink, light)))
+            for _ in range(35):
+                u, v = x+rng.randrange(-80, 80), y+rng.randrange(-22, 15)
+                d.polygon([(u-6, v), (u+rng.randrange(-28, 28), v-rng.randrange(8, 48)), (u+5, v)], fill=light)
+
+    # The winding trail widens towards the bottom of the banner.
+    for y in range(490, 800):
+        distance = (y-490)/310
+        x = 1170 + distance*125*sin(9*distance)
+        width = 5 + 162*distance**1.5 + rng.uniform(-5, 5)
+        d.line((x-width, y, x+width, y), fill=rng.choice(("#d9ac62", "#e1b86f", "#c79d59")))
+    for x, w in ((1190, 40), (1230, 12), (1275, 74), (1380, 18)):
+        d.polygon([(x, 0), (x+w, 0), (x-185+w*2, 690), (x-245, 690)], fill=(255, 244, 156, 39))
+    for _ in range(155):
+        x, y = rng.randrange(720, 1600), rng.randrange(210, 730)
+        r = rng.uniform(.8, 3.3)
+        d.ellipse((x-r, y-r, x+r, y+r), fill=(255, 242, 146, rng.randrange(60, 225)))
+    return image
+
+
 def panorama(width, height, *, fade=False):
     """Keep the horizon and both landmarks visible even on a shallow reading page."""
     source = horizon()

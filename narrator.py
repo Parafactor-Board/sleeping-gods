@@ -10,7 +10,8 @@ import displays
 import speech
 from library import text
 from story_book import (Book, FAILURE, RETURN, SUCCESS, condition, failure_modes, parts, routes, shared_penalty,
-                        spoken, summary, targets, trial_break)
+                        spoken, spoken_rule, summary, targets, trial_break)
+from story_cues import requirement
 from story_window import JumpPad, StoryWindow, fill_passage
 from voice_settings import VoiceSettings
 
@@ -18,10 +19,15 @@ from voice_settings import VoiceSettings
 class Narrator(ctk.CTkFrame):
     MODES = {"normal": text("Normál", "Normal"), "brutal": text("Brutális", "Brutal")}
 
-    def __init__(self, parent, folder, table_settings=None):
+    def __init__(self, parent, folder, table_settings=None, *, helm=None):
         super().__init__(parent, fg_color="transparent")
         self.book = Book(folder)
+        self.helm = helm
+        self.pending_trip = None
         self.profiles = speech.Profiles(folder)
+        self.sound = None
+        self.journal = None
+        self.decision = None
         self.table_settings = table_settings or displays.TableSettings()
         self.mode_path = self.book.path.with_name("game_mode.txt")
         try:
@@ -42,9 +48,9 @@ class Narrator(ctk.CTkFrame):
         ctk.CTkLabel(bar, text=text("Rész", "Section")).pack(side="left")
         self.entry = ctk.CTkEntry(bar, width=80, placeholder_text="3.1")
         self.entry.pack(side="left", padx=8)
-        self.entry.bind("<Return>", lambda _: self.open(self.entry.get(), True))
+        self.entry.bind("<Return>", lambda _: self.open_entry())
         ctk.CTkButton(bar, text=text("Megnyitás", "Open"), width=92,
-                      command=lambda: self.open(self.entry.get(), True)).pack(side="left")
+                      command=self.open_entry).pack(side="left")
         self.back = ctk.CTkButton(bar, text=text("Vissza", "Back"), width=72, command=self.undo)
         self.back.pack(side="left", padx=8)
         self.jump_button = ctk.CTkButton(bar, text=text("Ugrás", "Jump"), width=72, command=self.jump)
@@ -90,6 +96,9 @@ class Narrator(ctk.CTkFrame):
                                    fg_color="#102532", text_color="#f6edda", border_spacing=14)
         self.body.pack(fill="both", expand=True)
         self.body.tag_config("summary", foreground="#ffd078")
+        for tag, color in (("trial", "#ffcc82"), ("cost", "#ff9c89"), ("quest", "#d8bdff"),
+                           ("reward", "#8fe2a5"), ("keyword", "#88e6df"), ("hint", "#88e6df")):
+            self.body.tag_config(tag, foreground=color)
         self.home()
 
     def change_auto_read(self):
@@ -115,6 +124,8 @@ class Narrator(ctk.CTkFrame):
             self.display(*self.state, remember=False, narrate=False)
         elif self.stage:
             self.stage.render()
+        if self.journal is not None:
+            self.journal.record(text("Játékmód: ", "Mode: ") + label)
 
     def open_stage(self):
         if self.stage is None:
@@ -132,13 +143,15 @@ class Narrator(ctk.CTkFrame):
         self.choice_title = ""
         self.heading.configure(text=text("Mesélő", "Narrator"))
         self.status.configure(text="")
-        self.show(text("Írd be a történetrész számát, vagy kattints jobb gombbal a helyszínre a részletes "
-                       "térképen. Első alkalommal add meg a számát, utána bal kattintással megnyithatod.\n\n"
+        self.show(text("A hajón a helyszín számával irányíthatod a hajót. A történetben az Ugrás gombbal "
+                       "a hajó mozgatása nélkül válthatsz részt.\n\n"
                        "A próbatételeket és a harcokat az asztalon játsszátok le.",
-                       "Enter a story number, or right-click a location on the detailed map to assign its number. "
-                       "Then left-click it to open.\n\nResolve tests and combat at the table.") if self.book.pages()
+                       "Aboard ship, enter a location number to sail. In a story, use Jump to change sections "
+                       "without moving the ship.\n\nResolve tests and combat at the table.") if self.book.pages()
                   else text("A Kötet kezelése gombbal add hozzá a saját történetköteted PDF-jét.",
                             "Use Edit book to import your own storybook PDF."), "")
+        if self.helm is not None:
+            self.action(text("A hajóra", "Board ship"), self.board_ship)
         if self.stage:
             self.stage.render()
 
@@ -152,13 +165,15 @@ class Narrator(ctk.CTkFrame):
         self.wait_window(dialog)
         if self.on_ship:
             self.history.clear()
-            self.display(*self.state, remember=False)
+            self.display(*self.state, remember=False, narrate=False)
         elif self.key and self.book.story(self.key):
             self.open(self.key, narrate=False)
         else:
             self.home()
+        if self.journal is not None:
+            self.journal.record()
 
-    def open(self, key, follow=False, *, notify=True, narrate=True):
+    def open(self, key, follow=False, *, notify=True, narrate=True, event=None):
         key = key.strip().upper().replace(",", ".")
         story = self.book.story(key)
         if not story or not story[1]:
@@ -170,7 +185,7 @@ class Narrator(ctk.CTkFrame):
             return False
         if not follow:
             self.history.clear()
-        self.display(key, story[1], remember=follow, narrate=narrate)
+        self.display(key, story[1], remember=follow, narrate=narrate, event=event)
         return True
 
     def jump(self, host=None):
@@ -182,12 +197,57 @@ class Narrator(ctk.CTkFrame):
             self.pad = JumpPad(host, self.jump_to)
         return self.pad
 
+    def open_entry(self):
+        key = self.entry.get().strip()
+        if self.on_ship and self.helm and key.isdecimal() and len(key) <= 4:
+            self.ship_pad.value = key
+            self.ship_pad.update_value()
+            self.ship_pad.press("✓")
+        else:
+            self.open(key, True)
+
     def jump_to(self, key):
-        return self.open(key, follow=True, notify=False)
+        return self.open(key, follow=True, notify=False, event=text("Kézi ugrás", "Manual jump"))
+
+    def navigate_ship(self, pad):
+        key = pad.value
+        if not self.helm or not key.isdecimal():
+            return self.jump_to(key)
+        self.helm.prepare()
+        self.finish_trip(pad, key)
+        return True
+
+    def finish_trip(self, pad, key):
+        if self.pending_trip:
+            self.after_cancel(self.pending_trip)
+            self.pending_trip = None
+        if not self.on_ship or not pad.winfo_exists() or pad.value != key:
+            return
+        if not self.helm.ready():
+            pad.notice(text("Helyszínek keresése…", "Finding locations…"))
+            self.pending_trip = self.after(100, self.finish_trip, pad, key)
+            return
+        error = self.helm.sail(key)
+        if self.open(key, follow=True, notify=False, event=text("Helyszín megnyitása", "Open location")):
+            if error:
+                self.status.configure(text=text("A hajó nem mozdult. ", "Ship did not move. ") + error)
+            return
+        if error:
+            pad.notice(error, error=True)
+            return
+        # A partially scanned book must not prevent travel on the physical board.
+        self.entry.delete(0, "end")
+        for host in (self, self.stage):
+            if host and host.ship_pad:
+                host.ship_pad.value = ""
+                host.ship_pad.update_value()
+                host.ship_pad.notice(text("Cél: {} · A rész még nincs a kötetben.",
+                                          "Destination: {} · Section not imported.").format(key))
 
     def sync_ship_pad(self, host, area):
         if self.on_ship and host.ship_pad is None:
-            host.ship_pad = JumpPad(host, self.jump_to, area=area, prompt=self.current_body)
+            host.ship_pad = JumpPad(host, lambda _: self.navigate_ship(host.ship_pad),
+                                    area=area, prompt=self.current_body)
         elif not self.on_ship and host.ship_pad is not None:
             host.ship_pad.destroy()
             host.ship_pad = None
@@ -200,7 +260,7 @@ class Narrator(ctk.CTkFrame):
     def board_ship(self):
         self.display(None, "")
 
-    def display(self, key, passage, choice_title="", *, remember=True, narrate=True):
+    def display(self, key, passage, choice_title="", *, remember=True, narrate=True, event=None):
         if remember and self.state:
             self.history.append(self.state)
         self.state = key, passage, choice_title
@@ -211,12 +271,18 @@ class Narrator(ctk.CTkFrame):
             self.page = None
             self.heading.configure(text=text("A hajón", "Aboard ship"))
             self.status.configure(text="")
-            self.show(text("A hajón vagytok.\nVálasszatok helyszínt a térképen, vagy írjátok be a részszámot.",
-                           "You are aboard the ship.\nChoose a location on the map or enter a section number."), "")
+            if self.helm:
+                self.helm.prepare()
+            self.show(text("A hajón vagytok.\nÍrjátok be a helyszín számát, majd nyomjátok meg a pipát.",
+                           "You are aboard the ship.\nEnter the location number and press the check mark."), "")
         else:
             self.show_section(key, passage, choice_title)
         if self.stage:
             self.stage.render()
+        if self.journal is not None and narrate:
+            label = event or self.decision or choice_title or (
+                text("Vissza a hajóra", "Return to ship") if self.on_ship else text("Helyszín megnyitása", "Open location"))
+            self.journal.record(label)
         if narrate and self.auto_read.get() and self.message.strip():
             self.read()
 
@@ -242,10 +308,15 @@ class Narrator(ctk.CTkFrame):
         gate = condition(passage)
         if gate:
             rule, remaining = gate
-            self.show(rule, rule)
+            self.show(rule, spoken_rule(rule))
             target = targets(rule)[0]
-            self.action(text("Megvan", "We have it"), lambda: self.open(target, True))
-            self.action(text("Nincs meg", "We don't have it"), lambda: self.display(key, remaining))
+            yes, no = text("Megvan", "We have it"), text("Nincs meg", "We don't have it")
+            if self.requirement and self.requirement.excluded:
+                yes, no = no, yes
+            elif not self.requirement:
+                yes, no = text("A feltétel teljesül", "Condition met"), text("Nem teljesül", "Not met")
+            self.action(yes, lambda: self.open(target, True))
+            self.action(no, lambda: self.display(key, remaining))
             return
         body, choices = parts(passage)
         pause = trial_break(body)
@@ -293,18 +364,40 @@ class Narrator(ctk.CTkFrame):
 
     def undo(self):
         if self.history:
-            self.display(*self.history.pop(), remember=False)
+            self.display(*self.history.pop(), remember=False, event=text("Visszalépés", "Back"))
+
+    def journal_hint(self):
+        if not self.requirement:
+            return ""
+        words = self.journal.keywords if self.journal and self.journal.active else None
+        return self.requirement.hint(words)
+
+    def refresh_hint(self):
+        """Changing a keyword is not navigation: keep narration, choices and history intact."""
+        hint = self.journal_hint()
+        if hint == self.hint:
+            return
+        self.hint = hint
+        fill_passage(self.body, self.current_body, hint=hint)
+        if self.stage:
+            fill_passage(self.stage.body, self.current_body, self.choice_title, hint)
+            self.stage.layout_page()
 
     def show(self, body, message):
         self.stop()
         self.current_body = body
+        self.requirement = requirement(body) if self.key else None
+        self.hint = self.journal_hint()
+        if self.sound:
+            visible = f"{self.choice_title}\n{body}" if self.key else ""
+            self.sound.passage(visible, self.on_ship)
         self.options.clear()
         self.message = message
         self.recap = summary(body)
         self.play.configure(state="normal" if message else "disabled")
         self.brief.configure(state="normal" if self.recap else "disabled")
         self.back.configure(state="normal" if self.history else "disabled")
-        fill_passage(self.body, body)
+        fill_passage(self.body, body, hint=self.hint)
         self.sync_ship_pad(self, self.body)
         for widget in self.actions.winfo_children():
             widget.destroy()
@@ -312,6 +405,17 @@ class Narrator(ctk.CTkFrame):
         self.actions._parent_canvas.yview_moveto(0)
 
     def action(self, label, command, outcome=None):
+        # Both the controller and the player window use this command. Log only if navigation succeeds.
+        if command:
+            original = command
+
+            def command():
+                self.decision = label
+                try:
+                    return original()
+                finally:
+                    self.decision = None
+
         self.options.append((label, command, outcome))
         if not self.actions.winfo_children():
             self.actions.pack(side="bottom", fill="x", pady=(6, 0), before=self.body)
@@ -333,6 +437,8 @@ class Narrator(ctk.CTkFrame):
         except (OSError, ValueError) as exc:
             messagebox.showerror(text("Felolvasás", "Read aloud"), str(exc), parent=self.winfo_toplevel())
             return
+        if self.sound:
+            self.sound.speaking(True)
         self.play.configure(state="disabled")
         self.brief.configure(state="disabled")
         self.stop_button.configure(state="normal")
@@ -355,10 +461,14 @@ class Narrator(ctk.CTkFrame):
         if self.process:
             speech.close(self.process)
             self.process = None
+            if self.sound:
+                self.sound.speaking(False)
         self.play.configure(state="normal" if self.message else "disabled")
         self.brief.configure(state="normal" if self.recap else "disabled")
         self.stop_button.configure(state="disabled")
 
     def destroy(self):
+        if self.pending_trip:
+            self.after_cancel(self.pending_trip)
         self.stop()
         super().destroy()

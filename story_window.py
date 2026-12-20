@@ -8,12 +8,14 @@ from PIL import ImageTk
 
 import displays
 import story_art as art
+from journal import Journal
 from library import text
 from story_book import FAILURE, NUMBER, SUCCESS
+from story_cues import highlights
 from story_icons import SUMMARY
 
 
-def fill_passage(widget, body, title=""):
+def fill_passage(widget, body, title="", hint=""):
     """Use the same visible text and recap boundaries in both windows."""
     widget.configure(state="normal")
     widget.delete("1.0", "end")
@@ -26,8 +28,18 @@ def fill_passage(widget, body, title=""):
             widget.insert("end", prefix + line[len(SUMMARY):], "summary")
             in_summary = True
         else:
-            widget.insert("end", ("\n" if i else "") + line, ())
+            if i:
+                widget.insert("end", "\n", ())
+            offset = 0
+            for kind, start, end in highlights(line):
+                widget.insert("end", line[offset:start], ())
+                widget.insert("end", line[start:end], kind)
+                offset = end
+            widget.insert("end", line[offset:], ())
             in_summary = False
+    if hint:
+        widget.insert("end", "\n\n", ())
+        widget.insert("end", hint, "hint")
     widget.yview_moveto(0)
     widget.configure(state="disabled")
 
@@ -157,7 +169,7 @@ class JumpPad(tk.Frame):
     def update_value(self):
         if self.inline:
             self.note.grid_remove()
-            self.screen.configure(text=self.value or text("Részszám", "Section number"),
+            self.screen.configure(text=self.value or text("Helyszín száma", "Location number"),
                                   font=("Segoe UI", -23, "bold"), fg="#f6edda" if self.value else "#b5d6df")
         else:
             self.screen.configure(text=self.value or "—")
@@ -174,6 +186,11 @@ class JumpPad(tk.Frame):
         for digit in "0123456789":
             self.keys[digit].configure(state="normal" if more_digits else "disabled")
 
+    def notice(self, message, *, error=False):
+        self.note.grid()
+        self.note.configure(text=message, fg="#ffb5a4" if error else art.GOLD,
+                            wraplength=max(235, self.card.winfo_width()-40))
+
     def press(self, key):
         if self.inline:
             self.focus_set()
@@ -183,9 +200,7 @@ class JumpPad(tk.Frame):
                     if not self.inline:
                         self.destroy()
                 else:
-                    self.note.grid()
-                    self.note.configure(text=text("Nincs ilyen rész a kötetben.", "Section not found in the book."),
-                                        fg="#ffb5a4")
+                    self.notice(text("Nincs ilyen rész a kötetben.", "Section not found in the book."), error=True)
             return
         if key == "⌫":
             self.value = self.value[:-1]
@@ -216,13 +231,14 @@ class StoryWindow(tk.Toplevel):
         super().__init__(reader, bg=self.BG)
         self.reader = reader
         self.ship_pad = None
+        self.log_layer = self.journal = None
         self.full = False
         self.buttons = []
         self.title(text("Szunnyadó istenek – Mesélő", "Sleeping Gods – Narrator"))
         self.minsize(540, 360)
         self.geometry("940x650")
         self.bind("<F11>", lambda _: self.toggle_full())
-        self.bind("<Escape>", lambda _: self.full and self.toggle_full())
+        self.bind("<Escape>", self.escape)
 
         header = tk.Frame(self, bg=self.BG)
         header.pack(fill="x", padx=16, pady=10)
@@ -244,6 +260,9 @@ class StoryWindow(tk.Toplevel):
         self.back = control(text("‹  Vissza", "‹  Back"), reader.undo)
         self.jump_button = control(text("Ugrás  ↗", "Jump  ↗"), self.jump)
         self.jump_button.configure(bg=art.TEAL, activebackground="#24757a")
+        if reader.journal is not None:
+            self.log_button = control(text("Hajónapló", "Ship's log"), self.open_journal)
+            self.log_button.configure(fg=art.GOLD)
         self.mode_label = tk.StringVar(self, reader.MODES[reader.mode])
         self.mode_picker = tk.OptionMenu(header, self.mode_label, *reader.MODES.values(), command=reader.change_mode)
         self.chevron = tk.PhotoImage(master=self, width=16, height=7)
@@ -265,6 +284,10 @@ class StoryWindow(tk.Toplevel):
                             selectbackground=art.TEAL, selectforeground="white", cursor="arrow")
         self.body.tag_configure("summary", foreground=art.COPPER)
         self.body.tag_configure("choice", foreground=art.TEAL)
+        for tag, color in (("trial", "#764513"), ("cost", "#923220"), ("quest", "#584181"),
+                           ("reward", "#116048"), ("keyword", art.TEAL)):
+            self.body.tag_configure(tag, foreground=color)
+        self.body.tag_configure("hint", foreground=art.TEAL, spacing1=4, spacing3=5)
         self.page_scroll = ttk.Scrollbar(content, command=self.body.yview)
         self.body.configure(yscrollcommand=self.page_scroll.set)
         self.page.bind("<Configure>", self.layout_page)
@@ -287,16 +310,51 @@ class StoryWindow(tk.Toplevel):
     def jump(self):
         return self.reader.jump(self)
 
+    def open_journal(self):
+        # Stay inside the calibrated window, even on a borderless second monitor.
+        if self.log_layer is None:
+            self.log_layer = tk.Frame(self, bg=self.BG)
+            bar = tk.Frame(self.log_layer, bg=self.BG)
+            bar.pack(fill="x", padx=14, pady=(8, 0))
+            self.return_button = tk.Button(
+                bar, text=text("‹  Vissza a Mesélőhöz", "‹  Back to narrator"), command=self.close_journal,
+                font=("Segoe UI", -17, "bold"), bg=art.TEAL, fg=art.PAPER, padx=14, pady=6, bd=0,
+                activebackground="#24757a", activeforeground="white", cursor="hand2")
+            self.return_button.pack(side="left")
+            tk.Label(bar, text=text("Hajónapló", "Ship's log"), font=("Georgia", -23, "bold"),
+                     bg=self.BG, fg=self.GOLD).pack(side="right", padx=12)
+            main = self.reader.journal
+            self.journal = Journal(self.log_layer, main.atlas, session=main.session, on_resume=self.close_journal)
+            self.journal.pack(fill="both", expand=True)
+        self.log_layer.place(relwidth=1, relheight=1)
+        self.log_layer.lift()
+        self.return_button.focus_set()
+
+    def close_journal(self):
+        self.log_layer.place_forget()
+        self.focus_set()
+
+    def escape(self, event):
+        if self.log_layer is not None and self.log_layer.winfo_manager():
+            self.close_journal()
+        elif self.full:
+            self.toggle_full()
+
     def render(self):
         reader = self.reader
         self.mode_label.set(reader.MODES[reader.mode])
         self.heading.configure(text=text("{}. rész", "Section {}").format(reader.key)
                                if reader.key else reader.heading.cget("text"))
         self.back.configure(state="normal" if reader.history else "disabled")
-        body = reader.current_body if reader.state else text("Válasszatok helyszínt az Útitársban.",
-                                                            "Choose a location in the companion.")
-        fill_passage(self.body, body, reader.choice_title)
+        body = reader.current_body
+        if not reader.state:
+            body = (text("Szálljatok hajóra, majd adjátok meg a helyszín számát.",
+                         "Board the ship and enter a location number.") if reader.helm else
+                    text("Válasszatok helyszínt az Útitársban.", "Choose a location in the companion."))
+        fill_passage(self.body, body, reader.choice_title, reader.hint)
         reader.sync_ship_pad(self, self.body.master)
+        if self.log_layer is not None and self.log_layer.winfo_manager():
+            self.log_layer.lift()
         self.layout_page()
         for button in self.buttons:
             button.destroy()
@@ -368,10 +426,14 @@ class StoryWindow(tk.Toplevel):
         if event is not None and event.widget is not self:
             return
         width, height = self.winfo_width(), self.winfo_height()
-        if width < 680 and self.heading.pack_info()["side"] != "top":
+        compact = width < 760
+        if compact and self.heading.pack_info()["side"] != "top":
             self.heading.pack(side="top", fill="x", expand=False, before=self.close_button, pady=(0, 6))
-        elif width >= 680 and self.heading.pack_info()["side"] != "left":
+        elif not compact and self.heading.pack_info()["side"] != "left":
             self.heading.pack(side="left", fill="x", expand=True, after=self.mode_picker, pady=0)
+        if self.reader.journal is not None:
+            for button in (self.log_button, self.jump_button, self.back, self.close_button, self.full_button):
+                button.configure(padx=4 if width < 620 else 10)
         if self.full:
             label = text("Ablak  Esc", "Window  Esc") if width >= 800 else "Esc"
         else:
@@ -382,6 +444,7 @@ class StoryWindow(tk.Toplevel):
         self.body.configure(font=("Georgia", -size))
         self.body.tag_configure("choice", font=("Georgia", -size, "bold"))
         self.body.tag_configure("summary", font=("Georgia", -size, "italic"))
+        self.body.tag_configure("hint", font=("Segoe UI", -max(16, round(size*.78)), "bold"))
         self.button_font = ("Georgia", -max(16, round(size * .80)), "bold")
         self.fit_width()
         self.fit_height()

@@ -1,7 +1,9 @@
 """Local, image-based atlas for ParaFactor Board."""
 
 import json
+import math
 import os
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
@@ -11,12 +13,16 @@ from PIL import Image, ImageOps, ImageTk
 
 import displays
 import rotation
+import ship_model
+from journal import Journal
 from library import SETTINGS, local_pages, page_order, printed_numbers, spread_indices, sync_pages, text
 from living_map import LivingMap, artwork_for
 from map_editor import manage_maps
 from narrator import Narrator
+from navigation import Helm
 from scan_tools import join_images, repair_binding_edges
 from scene_detection import animation_layout
+from sound_panel import SoundPanel
 from world import WorldMap
 
 NAVY, GOLD = "#102532", "#ffd078"
@@ -66,6 +72,7 @@ class Atlas(ctk.CTk):
         self.spreads, self.position, self.spread = [], 0, ()
         self.split_x = 1
         self.image = self.photo = self.drag = self.pending = None
+        self.ship_job = self.ship_photo = self.steam_photo = self.ship_key = None
         self.artwork = self.scene = None
         self.digital = self.playing = self.show_marks = True
         self.placing = False
@@ -83,15 +90,25 @@ class Atlas(ctk.CTk):
         self.preview_key = self.preview_photo = None
         self.tabs = ctk.CTkTabview(self)
         self.tabs.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self.build_control(self.tabs.add(text("Vezérlés", "Controls")))
+        self.control_tab = text("Vezérlés", "Controls")
+        self.build_control(self.tabs.add(self.control_tab))
         world_tab = text("Világtérkép", "World map")
         self.world = WorldMap(self.tabs.add(world_tab), settings.parent / "world.jpg", self.select_region)
         self.world.pack(fill="both", expand=True, padx=6, pady=6)
         self.story_tab = text("Mesélő", "Narrator")
-        self.narrator = Narrator(self.tabs.add(self.story_tab), settings.parent, self.table_settings)
+        self.helm = Helm(self)
+        self.narrator = Narrator(self.tabs.add(self.story_tab), settings.parent, self.table_settings, helm=self.helm)
         self.narrator.pack(fill="both", expand=True, padx=8, pady=6)
         self.story_pins = []
         self.build_map(self.tabs.add(text("Térkép", "Map")))
+        self.sound_tab = text("Hangulat", "Soundscape")
+        self.sound = SoundPanel(self.tabs.add(self.sound_tab), settings, self.save)
+        self.sound.pack(fill="both", expand=True, padx=6, pady=6)
+        self.narrator.sound = self.sound
+        self.log_tab = text("Hajónapló", "Ship's log")
+        self.journal = Journal(self.tabs.add(self.log_tab), self)
+        self.journal.pack(fill="both", expand=True, padx=6, pady=6)
+        self.narrator.journal = self.journal
 
         self.map_win = tk.Toplevel(self)
         self.map_win.withdraw()
@@ -223,8 +240,9 @@ class Atlas(ctk.CTk):
                                     "R: rotate right. Shift+R: rotate left."),
                      justify="left").pack(anchor="w", pady=12)
 
-    def save(self):
-        data = {"pages": self.pages, "index": self.index, "ship": self.ship, "rotation": self.turns * 90}
+    def save(self, entry=None):
+        data = {"pages": self.pages, "index": self.index, "ship": self.ship, "rotation": self.turns * 90,
+                "soundscape": self.sound.options}
         tmp = self.settings.with_suffix(".tmp")
         try:
             self.settings.parent.mkdir(parents=True, exist_ok=True)
@@ -232,6 +250,7 @@ class Atlas(ctk.CTk):
             tmp.replace(self.settings)
         except OSError as error:
             messagebox.showerror(text("Sikertelen mentés", "Save failed"), str(error), parent=self)
+        self.journal.record(entry)
 
     def edit_maps(self):
         if not manage_maps(self, self.folder, on_overview=self.world.set_overview):
@@ -239,6 +258,7 @@ class Atlas(ctk.CTk):
         pages, index, ship = sync_pages(self.folder, self.pages, self.index, self.ship)
         if pages == self.pages:
             return
+        self.helm.cancel()
         self.pages, self.index, self.ship = pages, index, ship
         if pages:
             self.load_page()
@@ -253,6 +273,7 @@ class Atlas(ctk.CTk):
             self.filename.configure(text="")
             self.map_win.title(self.name)
             self.world.refresh([], None)
+            self.sound.map_changed(None)
             self.reset()
         self.save()
 
@@ -301,9 +322,11 @@ class Atlas(ctk.CTk):
             ImageOps.exif_transpose(source, in_place=True)
             return source.convert("RGB"), artwork, None
 
-    def load_page(self, new_pages=None, *, keep_view=False):
+    def load_page(self, new_pages=None, *, keep_view=False, destination=None):
         pages = new_pages or self.pages
         index = 0 if new_pages else self.index
+        if destination is not None:
+            index = destination
         spreads = spread_indices(pages)
         position = next(i for i, group in enumerate(spreads) if index in group)
         spread = spreads[position]
@@ -326,11 +349,14 @@ class Atlas(ctk.CTk):
             elif len(printed_numbers(path)) == 1:
                 repair_binding_edges(image)
         except (OSError, ValueError, Image.DecompressionBombError) as error:
+            if destination is not None:
+                return False
             messagebox.showerror(text("Az oldal nem nyitható meg", "Cannot open page"),
                                  f"{name}\n\n{error}", parent=self)
             if new_pages:
                 return False
             image = None
+        self.helm.cancel()
         if new_pages:
             self.pages, self.ship = new_pages, None
         self.spreads, self.position, self.spread = spreads, position, spread
@@ -350,6 +376,8 @@ class Atlas(ctk.CTk):
             self.controls()
             self.redraw()
         else:
+            point = self.ship_point() if self.ship and self.ship[0] in self.spread else None
+            self.sound.map_changed(scene, point)
             self.reset()
         return True
 
@@ -371,6 +399,10 @@ class Atlas(ctk.CTk):
         self.redraw()
 
     def destroy(self):
+        self.stop_ship()
+        self.helm.stop.set()
+        self.helm.cancel()
+        self.narrator.sound = None
         if self.display_job is not None:
             self.after_cancel(self.display_job)
         if self.pending is not None:
@@ -475,6 +507,7 @@ class Atlas(ctk.CTk):
         if self.map_on.get():
             self.place_map()
         else:
+            self.stop_ship()
             self.map_win.withdraw()
             self.destination.configure(text=text("Térkép bezárva", "Map hidden"))
             if self.scene:
@@ -536,13 +569,17 @@ class Atlas(ctk.CTk):
         self.controls()
 
     def clear_ship(self):
+        self.helm.cancel()
+        self.helm.arrival = None
         self.ship = None
         self.placing = False
+        self.sound.map_changed(self.scene)
         self.save()
         self.controls()
         self.redraw()
 
     def reset(self):
+        self.helm.cancel()
         self.zoom = 1
         self.cx = self.cy = 0.5
         self.controls()
@@ -551,6 +588,7 @@ class Atlas(ctk.CTk):
     def rotate(self, steps):
         if not self.image:
             return
+        self.helm.cancel()
         self.turns = (self.turns + steps) % 4
         self.cx, self.cy = rotation.point(self.cx, self.cy, steps)
         self.drag = None
@@ -572,6 +610,7 @@ class Atlas(ctk.CTk):
     def magnify(self, factor, x=None, y=None):
         if not self.image:
             return
+        self.helm.cancel()
         left, top, width, height = self.viewport()
         new = min(12, max(1, self.zoom * factor))
         if x is not None:
@@ -585,6 +624,9 @@ class Atlas(ctk.CTk):
     def press(self, event):
         if not self.image:
             return
+        if self.helm.timer is not None:
+            self.helm.cancel()
+            self.redraw()
         left, top, width, height = self.viewport()
         x, y = (event.x - left) / width, (event.y - top) / height
         if self.placing:
@@ -599,6 +641,7 @@ class Atlas(ctk.CTk):
             if ((u-x)*width)**2 + ((v-y)*height)**2 <= 13**2:
                 self.tabs.set(self.story_tab)
                 self.lift()
+                self.sound.map_changed(self.scene, (px, py))
                 self.narrator.open(key)
                 return True
         return False
@@ -616,6 +659,7 @@ class Atlas(ctk.CTk):
         x, y = rotation.point((event.x-left)/w, (event.y-top)/h, -self.turns)
         if not (0 <= x <= 1 and 0 <= y <= 1):
             return
+        point = x, y
         index = self.index
         if x > self.split_x:
             index, x = self.spread[1], (x-self.split_x)/(1-self.split_x)
@@ -634,17 +678,21 @@ class Atlas(ctk.CTk):
         book = self.narrator.book
         if book.story(key):
             book.pin(self.pages[index], key, x, y)
+            self.sound.map_changed(self.scene, point)
             self.story_pins = [(i, *pin) for i in self.spread for pin in book.pins(self.pages[i])]
         self.narrator.open(key)
 
     def place_ship(self, x, y):
         if 0 <= x <= 1 and 0 <= y <= 1:
+            self.helm.cancel()
+            self.helm.arrival = None
             x, y = rotation.point(x, y, -self.turns)
             # Keep the saved marker relative to its sheet even if its mate is removed.
             if x > self.split_x:
                 self.ship = [self.spread[1], (x - self.split_x) / (1 - self.split_x), y]
             else:
                 self.ship = [self.index, x / self.split_x, y]
+            self.sound.map_changed(self.scene, (x, y))
             self.toggle_marker()
             self.save()
             self.redraw()
@@ -654,6 +702,12 @@ class Atlas(ctk.CTk):
         if index == self.index:
             return x * self.split_x, y
         return self.split_x + x * (1 - self.split_x), y
+
+    def focus_ship(self, zoom):
+        self.zoom = max(1, min(12, zoom))
+        if self.ship and self.ship[0] in self.spread:
+            self.cx, self.cy = rotation.point(*self.ship_point(), self.turns)
+        self.redraw()
 
     def preview_press(self, event):
         if not self.image or not self.preview_photo:
@@ -666,6 +720,7 @@ class Atlas(ctk.CTk):
         elif event.num == 1 and self.open_pin(x, y, w, h):
             return
         elif self.zoom > 1:
+            self.helm.cancel()
             self.cx, self.cy = x, y
             self.redraw()
 
@@ -695,11 +750,7 @@ class Atlas(ctk.CTk):
             dy = min(0.5, self.canvas.winfo_height() / (2 * height))
             c.create_rectangle(left + (self.cx - dx) * w, top + (self.cy - dy) * h,
                                left + (self.cx + dx) * w, top + (self.cy + dy) * h, outline=GOLD, width=2)
-        if self.ship and self.ship[0] in self.spread:
-            sx, sy = rotation.point(*self.ship_point(), self.turns)
-            px, py = left + sx * w, top + sy * h
-            c.create_oval(px - 9, py - 9, px + 9, py + 9, fill=NAVY, outline=GOLD, width=2)
-            c.create_text(px, py, text="⚓", fill=GOLD, font=("Segoe UI Symbol", 10))
+        self.draw_ship(preview=True)
 
     def pan(self, event):
         if self.drag and self.image and self.zoom > 1:
@@ -715,6 +766,7 @@ class Atlas(ctk.CTk):
 
     def draw(self):
         self.pending = None
+        self.stop_ship()
         self.draw_preview()
         if not self.map_on.get():
             return
@@ -742,11 +794,78 @@ class Atlas(ctk.CTk):
         if self.scene:
             self.scene.draw((left, top, width, height), terrain, box, self.show_marks, self.playing,
                             self.trees.get(), self.turns)
-        if self.ship and self.ship[0] in self.spread:
-            sx, sy = self.ship_point()
-            x, y = rotation.point(left + width * sx, top + height * sy, self.turns, vw, vh)
-            c.create_oval(x - 17, y - 17, x + 17, y + 17, fill=NAVY, outline=GOLD, width=3, tags="ship")
-            c.create_text(x, y, text="⚓", fill=GOLD, font=("Segoe UI Symbol", 16), tags="ship")
+        self.draw_ship(preview=False)
+
+    def draw_ship(self, preview=None):
+        """Animate just the marker during a voyage, not the full scanned raster."""
+        if preview is None:
+            self.draw_ship(preview=True)
+            self.draw_ship(preview=False)
+            return
+        c = self.preview if preview else self.canvas
+        c.delete("ship")
+        if not self.image or not self.ship or self.ship[0] not in self.spread:
+            return
+        if preview:
+            if not self.preview_photo:
+                return
+            w, h = self.preview_photo.width(), self.preview_photo.height()
+            left, top = c.winfo_width()//2 - w//2, c.winfo_height()//2 - h//2
+        else:
+            self.stop_ship()
+            if not self.map_on.get():
+                return
+            left, top, w, h = self.viewport()
+
+        def screen(point):
+            sx, sy = rotation.point(*point, self.turns)
+            return left + sx*w, top + sy*h
+
+        trail = self.helm.trail
+        x, y = screen(trail[-1] if trail else self.ship_point())
+        if trail:
+            c.create_line([screen(point) for point in trail], fill=GOLD, width=2, dash=(5, 6),
+                          smooth=True, tags="ship")
+        if preview:
+            c.create_oval(x-9, y-9, x+9, y+9, fill=NAVY, outline=GOLD, width=2, tags="ship")
+            c.create_text(x, y, text="⚓", fill=GOLD, font=("Segoe UI Symbol", 10), tags="ship")
+            return
+
+        length = max(64, min(180, round(min(c.winfo_width(), c.winfo_height())*.17)))
+        arrived = self.helm.arrival == tuple(self.ship)
+        angle = 335
+        if arrived and self.helm.direction:
+            dx, dy = rotation.point(*self.helm.direction, self.turns, 0, 0)
+            angle = ship_model.bearing(dx*w, dy*h)
+        if arrived and not trail:
+            # Offset the hull, not the stored coordinates, so the printed number stays visible.
+            radius = min(90, min(w, h)*.023)
+            below = y + radius + length < c.winfo_height()
+            offset = radius + length*.67 if below else -radius - length*.37
+            c.create_line(x, y+(radius if below else -radius), x, y+offset, fill=GOLD, width=2, tags="ship")
+            y += offset
+        key = length, angle, bool(trail)
+        if self.ship_key != key:
+            self.ship_photo = ImageTk.PhotoImage(ship_model.ship_image(*key), master=c)
+            self.ship_key = key
+        now = time.monotonic() if self.playing else 0
+        y += length*.016*math.sin(now*2.6)
+        c.create_image(x, y, image=self.ship_photo, tags="ship")
+        sx, sy = ship_model.chimney(length, angle)
+        plume = ship_model.steam(length, round(math.cos(math.radians(angle))*2)/2, int(now*10)%12)
+        self.steam_photo = ImageTk.PhotoImage(plume, master=c)
+        c.create_image(x+sx, y+sy, image=self.steam_photo, tags="ship")
+        if self.playing and not trail:
+            self.ship_job = self.after(100, self.idle_ship)
+
+    def idle_ship(self):
+        self.ship_job = None
+        self.draw_ship(preview=False)
+
+    def stop_ship(self):
+        if self.ship_job is not None:
+            self.after_cancel(self.ship_job)
+            self.ship_job = None
 
 
 if __name__ == "__main__":
