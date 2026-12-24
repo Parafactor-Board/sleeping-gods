@@ -1,51 +1,30 @@
-"""The current Windows user's local Credential Manager entry for this plugin."""
+"""Keys and addresses of the external services, from the launcher's shared store.
 
-try:
-    import pywintypes
-    import win32cred
-except ImportError:
-    win32cred = None
+They are entered once, in the launcher's Services window, for every game (plugin.json "services"). This plugin
+only reads them: no key in its settings, a command line or the export archive.
+"""
+
+import json
+import os
+
+from library import ROOT, text
+
+STORE = ROOT / "userdata" / "services.json"
+WHERE = text("az indító Szolgáltatások… ablakában", "in the launcher's Services… window")
 
 
-TARGET = "ParaFactor Board/sleeping-gods/OpenAI"
-
-
-def load(target=TARGET):
-    if win32cred is None:
-        raise OSError("Credential Manager unavailable")
+def value(service, field, default=""):
+    """A missing or unreadable entry is simply not set: the caller decides whether it can work without it."""
     try:
-        blob = win32cred.CredRead(target, win32cred.CRED_TYPE_GENERIC)["CredentialBlob"]
-        return blob if isinstance(blob, str) else blob.decode("utf-16-le")
-    except pywintypes.error as exc:
-        if exc.winerror == 1168:  # ERROR_NOT_FOUND
-            return ""
-        raise OSError("Credential read failed") from None
-    except UnicodeError:
-        raise OSError("Invalid credential data") from None
+        found = json.loads(STORE.read_text(encoding="utf-8"))[service][field]
+    except (OSError, ValueError, LookupError, TypeError):
+        return default
+    return found.strip() or default if isinstance(found, str) else default
 
 
-def save(key, target=TARGET):
-    if win32cred is None:
-        raise OSError("Credential Manager unavailable")
-    if not key or not key.isascii() or not key.isprintable() or " " in key:
-        raise ValueError("Invalid API key")
-    try:
-        win32cred.CredWrite({
-            "Type": win32cred.CRED_TYPE_GENERIC,
-            "TargetName": target,
-            "UserName": "OpenAI" if target == TARGET else "TTS",
-            "CredentialBlob": key,
-            "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
-        })
-    except pywintypes.error:
-        raise OSError("Credential write failed") from None
-
-
-def forget(target=TARGET):
-    if win32cred is None:
-        raise OSError("Credential Manager unavailable")
-    try:
-        win32cred.CredDelete(target, win32cred.CRED_TYPE_GENERIC)
-    except pywintypes.error as exc:
-        if exc.winerror != 1168:
-            raise OSError("Credential deletion failed") from None
+def load(service="openai"):
+    """The key as it goes into a request header, so a value that cannot be one counts as none."""
+    key = value(service, "key")
+    if not key and service == "openai":
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+    return key if key.isascii() and key.isprintable() and " " not in key else ""

@@ -26,6 +26,18 @@ from sound_panel import SoundPanel
 from world import WorldMap
 
 NAVY, GOLD = "#102532", "#ffd078"
+DEFAULT_FRAME = (100, 50, 50)
+
+
+def read_frame(path):
+    try:
+        frame = json.loads(path.read_text(encoding="utf-8"))["fullscreen_map"]
+        if (isinstance(frame, list) and len(frame) == 3
+                and all(type(n) is int and 0 <= n <= 100 for n in frame) and frame[0] >= 25):
+            return tuple(frame)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return DEFAULT_FRAME
 
 
 def read_settings(path):
@@ -84,6 +96,7 @@ class Atlas(ctk.CTk):
         self.device = None
         self.display_job = None
         self.window_size = (1040, 596)
+        self.map_frame = read_frame(settings)
         self.map_on = tk.BooleanVar(self, True)
         self.full = tk.BooleanVar(self, False)
         self.trees = tk.BooleanVar(self, True)
@@ -220,6 +233,24 @@ class Atlas(ctk.CTk):
         place.columnconfigure(1, weight=1)
         self.table_note = ctk.CTkLabel(place, text="", wraplength=550, justify="left")
         self.table_note.grid(row=2, column=0, columnspan=3, sticky="w", pady=4)
+        area = section(body, text("Térképterület teljes képernyőn", "Fullscreen map area"))
+        area.columnconfigure(1, weight=1)
+        self.frame_controls = []
+        for row, label in enumerate((text("Méret", "Size"), text("Balra ↔ jobbra", "Left ↔ right"),
+                                     text("Fel ↔ le", "Top ↔ bottom"))):
+            ctk.CTkLabel(area, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            minimum = 25 if row == 0 else 0
+            slider = ctk.CTkSlider(area, from_=minimum, to=100, number_of_steps=100-minimum,
+                                   command=lambda value, i=row: self.adjust_frame(i, value))
+            slider.grid(row=row, column=1, sticky="ew", padx=14)
+            slider.bind("<ButtonRelease-1>", lambda event: self.save())
+            value = ctk.CTkLabel(area, width=54, anchor="e")
+            value.grid(row=row, column=2)
+            self.frame_controls.append((slider, value))
+        ctk.CTkButton(area, text=text("Alaphelyzet", "Reset"), width=110, command=self.reset_frame).grid(
+            row=3, column=2, sticky="e", pady=(5, 0))
+        self.frame_size = ctk.CTkLabel(area, text="", anchor="w")
+        self.frame_size.grid(row=3, column=0, columnspan=2, sticky="w", pady=(5, 0))
         kind = section(body, text("Térkép típusa", "Map type"))
         self.style = tk.StringVar(self, "digital")
         self.styles = []
@@ -242,7 +273,7 @@ class Atlas(ctk.CTk):
 
     def save(self, entry=None):
         data = {"pages": self.pages, "index": self.index, "ship": self.ship, "rotation": self.turns * 90,
-                "soundscape": self.sound.options}
+                "soundscape": self.sound.options, "fullscreen_map": self.map_frame}
         tmp = self.settings.with_suffix(".tmp")
         try:
             self.settings.parent.mkdir(parents=True, exist_ok=True)
@@ -484,15 +515,45 @@ class Atlas(ctk.CTk):
             self.full.set(self.table_device in self.monitors)
         self.place_map()
 
+    def map_monitor(self):
+        return (self.monitors.get(self.table_device) or self.monitors.get(self.device)
+                or next(iter(self.monitors.values()), None))
+
+    def update_frame(self, *, resize=False):
+        for i, (slider, label) in enumerate(self.frame_controls):
+            value = self.map_frame[i]
+            slider.set(value)
+            slider.configure(state="disabled" if i and self.map_frame[0] == 100 else "normal")
+            label.configure(text=f"{value}%")
+        target = self.map_monitor()
+        area = (displays.visible_area(target, self.table) if target else
+                (0, 0, self.winfo_screenwidth(), self.winfo_screenheight()))
+        x, y, w, h = displays.map_area(area, self.map_frame)
+        self.frame_size.configure(text=text("Térképablak: {} × {} képpont", "Map window: {} × {} pixels").format(w, h))
+        # While dragging, change only the geometry. Raising the map would cover the controls.
+        if resize and self.full.get() and self.map_on.get():
+            self.map_win.geometry(f"{w}x{h}+{x}+{y}")
+
+    def adjust_frame(self, index, value):
+        values = list(self.map_frame)
+        values[index] = round(value)
+        self.map_frame = tuple(values)
+        self.update_frame(resize=True)
+
+    def reset_frame(self):
+        self.map_frame = DEFAULT_FRAME
+        self.update_frame(resize=True)
+        self.save()
+
     def place_map(self):
+        self.update_frame()
         if not self.map_on.get():
             return
-        target = (self.monitors.get(self.table_device) or self.monitors.get(self.device)
-                  or next(iter(self.monitors.values()), None))
+        target = self.map_monitor()
         win = self.map_win
         if win.winfo_viewable() and not win.overrideredirect() and win.state() == "normal":
             self.window_size = win.winfo_width(), win.winfo_height()
-        displays.place(win, target, self.table, self.full.get(), self.window_size)
+        displays.place(win, target, self.table, self.full.get(), self.window_size, frame=self.map_frame)
         win.deiconify()
         win.lift()
         label = next((name for name, device in self.choices.items() if target and device == target.device), "")
@@ -565,6 +626,8 @@ class Atlas(ctk.CTk):
         self.hint.configure(text=hint)
 
     def toggle_marker(self):
+        if self.helm.chart:
+            self.helm.cancel()
         self.placing = not self.placing
         self.controls()
 
@@ -624,6 +687,9 @@ class Atlas(ctk.CTk):
     def press(self, event):
         if not self.image:
             return
+        if self.helm.chart:
+            self.helm.cancel()
+            return
         if self.helm.timer is not None:
             self.helm.cancel()
             self.redraw()
@@ -648,6 +714,9 @@ class Atlas(ctk.CTk):
 
     def bind_story(self, event):
         if not self.image:
+            return
+        if self.helm.chart:
+            self.helm.cancel()
             return
         if event.widget is self.preview:
             if not self.preview_photo:
@@ -712,6 +781,9 @@ class Atlas(ctk.CTk):
     def preview_press(self, event):
         if not self.image or not self.preview_photo:
             return
+        if self.helm.chart:
+            self.helm.cancel()
+            return
         w, h = self.preview_photo.width(), self.preview_photo.height()
         x = (event.x - self.preview.winfo_width() // 2 + w // 2) / w
         y = (event.y - self.preview.winfo_height() // 2 + h // 2) / h
@@ -731,16 +803,19 @@ class Atlas(ctk.CTk):
         if not self.image:
             c.create_text(x, y, text=text("Nyiss meg egy térképképet.", "Open a map image."), fill="white")
             return
-        iw, ih = rotation.size(*self.image.size, self.turns)
+        chart = self.helm.chart
+        image = chart.image if chart else self.image
+        iw, ih = rotation.size(*image.size, self.turns)
         scale = min(c.winfo_width() / iw, c.winfo_height() / ih)
-        w, h = max(1, round(self.image.width * scale)), max(1, round(self.image.height * scale))
-        if self.preview_key != (w, h, self.show_marks, self.turns):
-            thumb = self.image.resize((w, h), Image.Resampling.LANCZOS, reducing_gap=2)
-            if self.scene and self.scene.marks and self.show_marks:
+        w, h = max(1, round(image.width * scale)), max(1, round(image.height * scale))
+        key = w, h, self.show_marks, self.turns, id(image)
+        if self.preview_key != key:
+            thumb = image.resize((w, h), Image.Resampling.LANCZOS, reducing_gap=2)
+            if not chart and self.scene and self.scene.marks and self.show_marks:
                 marks = self.scene.marks.resize((w, h), Image.Resampling.BILINEAR)
                 thumb.paste(marks, mask=marks)
             self.preview_photo = ImageTk.PhotoImage(rotation.image(thumb, self.turns), master=c)
-            self.preview_key = w, h, self.show_marks, self.turns
+            self.preview_key = key
         w, h = rotation.size(w, h, self.turns)
         c.create_image(x, y, image=self.preview_photo)
         left, top = x - w // 2, y - h // 2
@@ -780,6 +855,22 @@ class Atlas(ctk.CTk):
             c.create_text(w / 2, h / 2 + 26, text=prompt, fill="white", font=("Segoe UI", 13),
                           width=max(1, w - 40), justify="center")
             return
+        chart = self.helm.chart
+        if chart:
+            # Temporary chart coordinates must never replace the saved sheet, pins or scene.
+            if self.scene:
+                self.scene.stop()
+            view = chart.viewport(w, h, self.turns)
+            left, top, width, height = rotation.rect(view, -self.turns, w, h)
+            vw, vh = rotation.size(w, h, self.turns)
+            sx, sy = chart.image.width / width, chart.image.height / height
+            box = -left*sx, -top*sy, (vw-left)*sx, (vh-top)*sy
+            terrain = chart.image.transform((vw, vh), Image.Transform.EXTENT, box,
+                                            Image.Resampling.BILINEAR, fillcolor="#091922")
+            self.photo = ImageTk.PhotoImage(rotation.image(terrain, self.turns), master=self)
+            c.create_image(w/2, h/2, image=self.photo)
+            self.draw_ship(preview=False)
+            return
         view = self.viewport()
         # Crop in the original orientation, then rotate only the visible raster.
         left, top, width, height = rotation.rect(view, -self.turns, w, h)
@@ -815,7 +906,10 @@ class Atlas(ctk.CTk):
             self.stop_ship()
             if not self.map_on.get():
                 return
-            left, top, w, h = self.viewport()
+            if self.helm.chart:
+                left, top, w, h = self.helm.chart.viewport(c.winfo_width(), c.winfo_height(), self.turns)
+            else:
+                left, top, w, h = self.viewport()
 
         def screen(point):
             sx, sy = rotation.point(*point, self.turns)
@@ -823,6 +917,11 @@ class Atlas(ctk.CTk):
 
         trail = self.helm.trail
         x, y = screen(trail[-1] if trail else self.ship_point())
+        if self.helm.chart:
+            tx, ty = screen(self.helm.route[-1])
+            radius = 6 if preview else max(10, (w if self.turns % 2 else h)*self.helm.chart.arrival[0][3]*.028)
+            c.create_oval(tx-radius, ty-radius, tx+radius, ty+radius, outline=NAVY, width=4, tags="ship")
+            c.create_oval(tx-radius, ty-radius, tx+radius, ty+radius, outline=GOLD, width=2, tags="ship")
         if trail:
             c.create_line([screen(point) for point in trail], fill=GOLD, width=2, dash=(5, 6),
                           smooth=True, tags="ship")
@@ -832,6 +931,8 @@ class Atlas(ctk.CTk):
             return
 
         length = max(64, min(180, round(min(c.winfo_width(), c.winfo_height())*.17)))
+        if self.helm.chart:
+            length = round(length * (.64 + .36*abs(self.helm.chart.phase)))
         arrived = self.helm.arrival == tuple(self.ship)
         angle = 335
         if arrived and self.helm.direction:

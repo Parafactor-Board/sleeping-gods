@@ -11,7 +11,6 @@ from unittest.mock import MagicMock, Mock, patch
 
 import customtkinter as ctk
 
-import key_store
 import speech
 from narrator import Narrator
 from scan_tools import Page
@@ -25,6 +24,15 @@ class SpeechTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
         self.profiles = speech.Profiles(self.folder)
+        # Never the real launcher store: it holds the player's own keys and server address.
+        self.store = self.folder / "services.json"
+        patcher = patch("key_store.STORE", self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def services(self, **entries):
+        """What the player entered in the launcher's Services window."""
+        self.store.write_text(json.dumps(entries), encoding="utf-8")
 
     def test_profiles_remember_voice_but_never_keys(self):
         self.assertEqual(self.profiles.engine, "windows")
@@ -111,19 +119,62 @@ class SpeechTests(unittest.TestCase):
             load.assert_not_called()
             start.assert_not_called()
 
-    def test_key_destinations_and_custom_urls(self):
-        self.assertEqual(speech.credential("openai", {}), key_store.TARGET)
-        a = speech.profile("openai_compat", dict(url="http://localhost:8880/", consent=True))
-        b = dict(a, url="https://example.invalid")
-        self.assertNotEqual(speech.credential("openai_compat", a), speech.credential("openai_compat", b))
-        with patch("key_store.load", return_value="") as load, \
-                patch.dict("os.environ", OPENAI_API_KEY="dummy"):
-            self.assertEqual(speech.api_key("openai_compat", a), "")
-            load.assert_called_once_with(speech.credential("openai_compat", a))
+    def test_keys_and_addresses_come_from_the_launcher(self):
+        local = speech.profile("openai_compat", dict(consent=True, endpoint="http://127.0.0.1:8880"))
+        with patch.dict("os.environ", OPENAI_API_KEY="dummy"):
+            self.assertEqual(speech.api_key("openai_compat", speech.target("openai_compat", local)), "")
             self.assertEqual(speech.api_key("openai", {"consent": True}), "dummy")
-        for url in ("http://user:secret@localhost", "https://example.invalid/?key=private", "file:///tmp"):
-            with self.assertRaises(ValueError):
-                speech.profile("xtts", dict(url=url))
+            self.services(openai={"key": " shared "}, azure={"key": "az", "region": "northeurope"},
+                          openai_compat={"url": "https://tts.example.com/v1/", "key": "own"})
+            self.assertEqual(speech.api_key("openai", {"consent": True}), "shared")
+        self.assertEqual(speech.target("azure", {})["region"], "northeurope")
+        with self.assertRaises(speech.VoiceError):
+            speech.api_key("google", {"consent": True})
+        # The consent was for the local server: neither the text nor the key goes to the new one.
+        self.assertFalse(speech.permitted("openai_compat", local))
+        with patch("speech.subprocess.Popen") as start, patch("speech.request") as request:
+            with self.assertRaises(speech.VoiceError):
+                speech.start("openai_compat", dict(local, voice="af"), "Teszt")
+            with self.assertRaises(speech.VoiceError):
+                speech.voices("openai_compat", local)
+            start.assert_not_called()
+            request.assert_not_called()
+        moved = dict(local, endpoint="https://tts.example.com/v1")
+        self.assertTrue(speech.permitted("openai_compat", moved))
+        self.assertEqual(speech.api_key("openai_compat", speech.target("openai_compat", moved)), "own")
+        for url in ("http://user:secret@localhost", "https://example.invalid/?key=private", "file:///tmp",
+                    "http://localhost:0", "http://localhost:99999", "http://local host"):
+            self.services(xtts={"url": url})
+            with self.subTest(url=url), self.assertRaises(speech.VoiceError):
+                speech.address("xtts")
+            self.assertFalse(speech.permitted("xtts", dict(consent=True, endpoint=url)))
+        self.services(azure={"region": "west europe"})
+        with self.assertRaises(speech.VoiceError):
+            speech.region()
+
+    def test_consent_from_an_older_version_stays_with_its_server(self):
+        self.profiles.path.write_text(json.dumps({"engine": "xtts", "profiles": {"xtts": {
+            "url": "http://10.0.0.5:8020/", "voice": "narrator", "consent": True}}}), encoding="utf-8")
+        restored = speech.Profiles(self.folder)
+        cfg = restored.get("xtts")
+        self.assertEqual((restored.engine, cfg["endpoint"]), ("xtts", "http://10.0.0.5:8020"))
+        self.assertNotIn("url", cfg)
+        self.assertFalse(speech.permitted("xtts", cfg))
+        self.services(xtts={"url": "http://10.0.0.5:8020"})
+        self.assertTrue(speech.permitted("xtts", cfg))
+        restored.save("xtts", cfg)
+        self.assertNotIn('"url"', restored.path.read_text(encoding="utf-8"))
+        self.assertEqual(speech.Profiles(self.folder).get("xtts"), cfg)
+        self.assertEqual(speech.profile("xtts", dict(endpoint="http://10.0.0.5:8020"))["endpoint"], "")
+
+    def test_manifest_shows_the_defaults_used_here(self):
+        manifest = json.loads(Path(speech.__file__).with_name("plugin.json").read_text(encoding="utf-8"))
+        declared = {s["id"]: {f["id"]: f.get("default", "") for f in s["fields"]} for s in manifest["services"]}
+        self.assertEqual(declared.keys(), speech.ENGINES.keys() - speech.LOCAL)
+        self.assertEqual({name: fields["url"] for name, fields in declared.items() if "url" in fields},
+                         speech.ADDRESSES)
+        self.assertEqual(declared["azure"]["region"], speech.REGION)
+        self.assertTrue(all("key" in fields for fields in declared.values()))
 
     def test_only_complete_piper_pairs_are_listed(self):
         cfg = speech.profile("piper", dict(models_dir=self.folder))
@@ -143,7 +194,8 @@ class SpeechTests(unittest.TestCase):
                 response = pcm
             if engine == "google":
                 response = json.dumps({"audioContent": base64.b64encode(audio).decode()})
-            cfg = speech.profile(engine, dict(voice="Anna · test-id", speed=1.1, consent=True))
+            cfg = speech.target(engine, speech.profile(engine, dict(
+                voice="Anna · test-id", speed=1.1, consent=True, endpoint=speech.ADDRESSES.get(engine))))
             with self.subTest(engine=engine), patch("speech.request", return_value=response) as send:
                 self.assertEqual(speech.synthesize(engine, cfg, "dummy", "A & B"), audio)
                 path, body = send.call_args.args[-2:]
@@ -268,8 +320,7 @@ class SpeechTests(unittest.TestCase):
         self.profiles.save("piper", dict(voice=names[0]))
         app = ctk.CTk()
         try:
-            with patch("speech.voices", return_value=names), patch("speech.start") as start, \
-                    patch("speech.close"), patch("key_store.save") as save:
+            with patch("speech.voices", return_value=names), patch("speech.start") as start, patch("speech.close"):
                 dialog = VoiceSettings(app, self.profiles)
                 deadline = time.monotonic() + 3
                 while dialog.job and time.monotonic() < deadline:
@@ -286,12 +337,11 @@ class SpeechTests(unittest.TestCase):
                 self.assertEqual([cfg["voice"], cfg["dialogue_voice"], cfg["reply_voice"]],
                                  [names[0], names[2], names[1]])
                 dialog.preview()
-                start.assert_called_once_with("piper", cfg, speech.REPLY_SAMPLE, "")
+                start.assert_called_once_with("piper", cfg, speech.REPLY_SAMPLE)
                 self.assertEqual([v for v, _ in speech.segments(speech.REPLY_SAMPLE, cfg)],
                                  [names[0], names[2], names[1]])
                 dialog.stop()
                 dialog.save()
-                save.assert_not_called()
                 self.assertEqual(speech.Profiles(self.folder).get("piper"), cfg)
         finally:
             for job in app.tk.call("after", "info"):
@@ -314,45 +364,67 @@ class SpeechTests(unittest.TestCase):
         with patch("speech.subprocess.Popen") as start:
             proc = start.return_value
             proc.poll.return_value = proc.stderr = None
-            speech.start("openai", dict(consent=True), "Story text", "dummy-key")
+            self.services(openai={"key": "dummy-key"}, xtts={"url": "http://10.0.0.5:8020", "key": "own-key"})
+            speech.start("openai", dict(consent=True), "Story text")
             self.assertNotIn("dummy-key", str(start.call_args))
             self.assertNotIn("Story text", str(start.call_args))
             payload = json.loads(proc.stdin.write.call_args.args[0])
             self.assertEqual(payload[2:], ["dummy-key", "Story text"])
+            speech.start("xtts", dict(consent=True, endpoint="http://10.0.0.5:8020"), "Story text")
+            self.assertNotIn("own-key", str(start.call_args))
+            self.assertNotIn("10.0.0.5", str(start.call_args))
+            engine, cfg, key, _ = json.loads(proc.stdin.write.call_args.args[0])
+            self.assertEqual((engine, cfg["url"], key), ("xtts", "http://10.0.0.5:8020", "own-key"))
             speech.close(proc)
             proc.terminate.assert_called_once()
             proc.wait.assert_called_once()
 
     def test_dialog_preview_save_and_both_read_modes(self):
-        self.profiles.save("xtts", dict(consent=True))
+        self.services(xtts={"url": "http://10.0.0.5:8020", "key": "test-key"})
+        self.profiles.save("xtts", dict(consent=True, endpoint="http://10.0.0.5:8020"))
         app = ctk.CTk()
         try:
             reader = Narrator(app, self.folder)
             reader.pack()
             dialog = VoiceSettings(reader, reader.profiles)
-            dialog.key.set("old-key")
+            shown = dialog.remote.cget("text")
+            self.assertIn("http://10.0.0.5:8020", shown)
+            self.assertNotIn("test-key", shown)
+            self.assertEqual(list(dialog.fields), [])
+            self.assertTrue(dialog.consent.get())
             dialog.dialogue.set("old-voice")
             dialog.reply.set("old-reply")
-            dialog.fields["url"].set("http://localhost:8020")
-            self.assertFalse(dialog.consent.get())
-            self.assertEqual(dialog.key.get(), "")
+            # The address changes in the launcher while this window is open.
+            self.services(xtts={"url": "http://localhost:8020", "key": "test-key"})
+            with patch("speech.subprocess.Popen") as start, patch("speech.request") as request:
+                dialog.save()
+                self.assertTrue(dialog.winfo_exists())
+                self.assertEqual(speech.Profiles(self.folder).get("xtts")["endpoint"], "http://10.0.0.5:8020")
+                self.assertIn("http://localhost:8020", dialog.remote.cget("text"))
+                self.assertFalse(dialog.consent.get())
+                dialog.preview()
+                dialog.fetch()
+                start.assert_not_called()
+                request.assert_not_called()
             self.assertEqual(dialog.dialogue.get(), SAME_VOICE)
             self.assertEqual(dialog.reply.get(), SAME_SPEAKER)
             dialog.consent.set(True)
-            dialog.key.set("test-key")
             dialog.voice.set("beszelo")
             dialog.dialogue.set("szereplo")
             dialog.speeds.set(.9)
             cfg = dialog.settings()
-            self.assertEqual(cfg["dialogue_voice"], "szereplo")
-            with patch("speech.start", side_effect=lambda *args: Mock()) as start, \
-                    patch("speech.close") as stop, patch("key_store.save") as save:
+            self.assertEqual((cfg["dialogue_voice"], cfg["endpoint"]), ("szereplo", "http://localhost:8020"))
+            with patch("speech.start", side_effect=lambda *args: Mock()) as start, patch("speech.close") as stop:
                 dialog.preview()
-                start.assert_called_once_with("xtts", cfg, speech.SAMPLE, "test-key")
+                start.assert_called_once_with("xtts", cfg, speech.SAMPLE)
                 dialog.preview()
                 dialog.save()
-                save.assert_called_once_with("test-key", speech.credential("xtts", cfg))
-                self.assertEqual(speech.Profiles(self.folder).get("xtts"), cfg)
+                saved = speech.Profiles(self.folder)
+                self.assertEqual((saved.engine, saved.get("xtts")), ("xtts", cfg))
+                self.assertNotIn("test-key", saved.path.read_text(encoding="utf-8"))
+                self.assertTrue(speech.permitted("xtts", cfg))
+                self.services(xtts={"url": "http://10.0.0.9:8020"})
+                self.assertFalse(speech.permitted("xtts", cfg))
                 reader.show("Hosszú.\n[könyv] Rövid.", "Hosszú.")
                 reader.read()
                 start.assert_called_with("xtts", cfg, "Hosszú.")

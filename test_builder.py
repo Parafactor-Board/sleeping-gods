@@ -16,7 +16,7 @@ import key_store
 from image_ai import local_ai, openai_edit, repair_spine
 from library import local_pages, sync_pages
 from living_map import artwork_for
-from map_builder import Builder
+from map_builder import CLOUD, Builder
 from map_editor import MapManager
 from scan_order import ScanOrder
 from scan_tools import PageNumberError, assemble, build_map, group_scans, plan, read_pages, repair_gutter
@@ -198,23 +198,54 @@ class BuilderTests(unittest.TestCase):
         finally:
             app.destroy()
 
-    @unittest.skipIf(key_store.win32cred is None, "Windows credentials unavailable")
-    def test_key_storage(self):
-        with patch("key_store.win32cred") as vault:
-            vault.CredRead.side_effect = key_store.pywintypes.error(1168, "CredRead", "not found")
+    def test_keys_come_from_the_launcher_store(self):
+        store = self.root / "services.json"
+        with patch("key_store.STORE", store), patch.dict("os.environ", OPENAI_API_KEY=""):
             self.assertEqual(key_store.load(), "")
-            with self.assertRaises(ValueError):
-                key_store.save(" ")
-            vault.CredWrite.assert_not_called()
-            key_store.save("dummy-test")
-            vault.CredRead.side_effect = None
-            vault.CredRead.return_value = vault.CredWrite.call_args.args[0]
-            self.assertEqual(key_store.load(), "dummy-test")
-            key_store.forget()
-            vault.CredDelete.assert_called_once_with(key_store.TARGET, vault.CRED_TYPE_GENERIC)
-            vault.CredRead.side_effect = key_store.pywintypes.error(5, "CredRead", "access denied")
-            with self.assertRaises(OSError):
-                key_store.load()
+            for broken in ("{", "[]", json.dumps({"openai": "dummy"}), json.dumps({"openai": {"key": 5}}),
+                           json.dumps({"openai": {"key": "two words"}}), json.dumps({"openai": {"key": "ékezet"}})):
+                store.write_text(broken, encoding="utf-8")
+                with self.subTest(broken=broken):
+                    self.assertEqual(key_store.load(), "")
+            store.write_text(json.dumps({"openai": {"key": " dummy-test "},
+                                         "xtts": {"url": " http://10.0.0.5:8020 ", "key": ""}}), encoding="utf-8")
+            self.assertEqual((key_store.load(), key_store.load("xtts")), ("dummy-test", ""))
+            self.assertEqual(key_store.value("xtts", "url", "default"), "http://10.0.0.5:8020")
+            self.assertEqual(key_store.value("azure", "region", "westeurope"), "westeurope")
+            with patch.dict("os.environ", OPENAI_API_KEY=" from-env "):
+                self.assertEqual(key_store.load(), "dummy-test")
+                store.unlink()
+                self.assertEqual((key_store.load(), key_store.load("elevenlabs")), ("from-env", ""))
+
+    @patch("map_builder.assemble", return_value=Image.new("RGB", (200, 100)))
+    def test_cloud_mode_takes_the_key_from_the_launcher(self, _assemble):
+        store = self.root / "services.json"
+        app = Builder(self.manager(), self.maps)
+        try:
+            app.withdraw()
+            app.pages = read_pages(self.inputs)
+            app.group_changed()
+            app.fill_numbers()
+            with patch("key_store.STORE", store), patch.dict("os.environ", OPENAI_API_KEY=""), \
+                    patch("map_builder.messagebox") as box, patch("map_builder.threading.Thread") as worker:
+                app.method.set(CLOUD)
+                app.select_method(CLOUD)
+                self.assertIn(key_store.WHERE, app.info.cget("text"))
+                app.run()
+                box.showerror.assert_called_once()
+                box.askyesno.assert_not_called()
+                store.write_text(json.dumps({"openai": {"key": "dummy-test"}}), encoding="utf-8")
+                app.method_changed(CLOUD)
+                self.assertNotIn(key_store.WHERE, app.info.cget("text"))
+                self.assertNotIn("dummy-test", app.info.cget("text"))
+                box.askyesno.return_value = False
+                app.run()
+                worker.assert_not_called()
+                box.askyesno.return_value = True
+                app.run()
+                self.assertEqual(worker.call_args.kwargs["args"][2].keywords, {"key": "dummy-test"})
+        finally:
+            app.destroy()
 
     def test_failure_and_inserting_a_page(self):
         jobs = plan(read_pages(self.inputs), False, 6, self.maps)

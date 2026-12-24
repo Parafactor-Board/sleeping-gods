@@ -102,10 +102,22 @@ def visible_area(monitor, table):
         return monitor.bounds
 
 
-def place(window, monitor, table, full, window_size):
+def map_area(area, frame):
+    """Scale within the calibrated rectangle, then position in the remaining space."""
+    x, y, w, h = area
+    size, horizontal, vertical = frame
+    width, height = max(1, round(w * size / 100)), max(1, round(h * size / 100))
+    return (x + round((w - width) * horizontal / 100),
+            y + round((h - height) * vertical / 100), width, height)
+
+
+def place(window, monitor, table, full, window_size, *, frame=None):
     """Use a borderless Toplevel: Tk's built-in fullscreen targets the primary display on Windows."""
     window.state("normal")
     window.overrideredirect(full)
+    if monitor is None and full and frame:
+        bounds = (0, 0, window.winfo_screenwidth(), window.winfo_screenheight())
+        monitor = Monitor("", bounds, bounds)
     if monitor is None:
         window.attributes("-topmost", False)
         window.attributes("-fullscreen", full)
@@ -113,6 +125,8 @@ def place(window, monitor, table, full, window_size):
     window.attributes("-fullscreen", False)
     area = visible_area(monitor, table)
     window.attributes("-topmost", full and area != monitor.bounds)
+    if full and frame:
+        area = map_area(area, frame)
     x, y, w, h = area
     if not full:
         wx, wy, ww, wh = monitor.work

@@ -48,6 +48,51 @@ class StoryTests(unittest.TestCase):
         self.book.add(3, self.sources[:1], ["# 3.1\nCsere"], replace=True)
         self.assertFalse(self.book.story("3.1")[2])
 
+    def test_delete_pages_rebuilds_sections_without_renumbering_or_removing_campaigns(self):
+        self.sources[0].path.write_bytes(b"original")
+        self.book.add(4, self.sources, ["# 1\nLapozz a 2-höz.", "Folytatás.\n# 2 [Laukat]\nCél.",
+                                       "További sor.\n# 3\nVége."])
+        for n in (4, 5):
+            self.book.edit(n, self.book.page(n)[2], True, marks=[("mint", "1.0", "1.2")])
+        self.book.pin("map.jpg", "2", .2, .4)
+        with self.book.connect() as db:
+            db.execute("INSERT INTO campaigns VALUES(1,'Test',1,'today','{}')")
+            db.execute("INSERT INTO campaign_log VALUES(1,1,'today','2','note')")
+        self.book.delete_pages([5])
+        self.assertEqual(self.book.pages(), [4, 6])
+        self.assertEqual(self.book.story("1"), (4, "Lapozz a 2-höz.", 1))
+        self.assertEqual(self.book.report(4), (2, ["2"]))
+        self.assertIsNone(self.book.story("2"))
+        self.assertIsNone(self.book.author("2"))
+        self.assertTrue(self.book.marks(4))
+        self.assertFalse(self.book.marks(5))
+        self.book.delete_pages([4, 6])
+        self.assertEqual(self.book.pages(), [])
+        self.assertEqual(self.book.report(4), (0, []))
+        self.assertEqual(self.book.locate("2"), [("map.jpg", .2, .4)])
+        self.assertEqual(self.sources[0].path.read_bytes(), b"original")
+        with self.book.connect() as db:
+            self.assertEqual(db.execute("SELECT name FROM campaigns").fetchall(), [("Test",)])
+            self.assertEqual(db.execute("SELECT entry FROM campaign_log").fetchall(), [("note",)])
+            for table in ("pages", "page_marks", "stories", "links", "credits"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        self.book.add(1, self.sources[:1], ["# 2\nÚj szöveg."])
+        self.assertEqual(self.book.story("2"), (1, "Új szöveg.", 0))
+
+    def test_deletion_is_atomic_for_stale_selection_or_failed_rebuild(self):
+        self.book.add(1, self.sources, ["# 1\nEgy", "# 2\nKettő", "# 3\nHárom"])
+        self.book.edit(1, "# 1\nJavítás", True, marks=[("mint", "1.0", "1.2")])
+        self.book.delete_pages([])
+        with self.assertRaises(ValueError):
+            self.book.delete_pages([1, 99])
+        with patch.object(self.book, "rebuild", side_effect=ValueError("failed")), self.assertRaises(ValueError):
+            self.book.delete_pages([1, 3])
+        self.assertEqual(self.book.pages(), [1, 2, 3])
+        self.assertEqual(self.book.story("1"), (1, "Javítás", 1))
+        self.assertTrue(self.book.marks(1))
+        self.book.delete_pages([3, 1])
+        self.assertEqual(self.book.pages(), [2])
+
     def test_gaps_and_unresolved_headings_stop_narration(self):
         self.book.add(1, self.sources[:1], ["# 1\nEgy\n# ?\nRejtett"])
         self.book.add(3, self.sources[1:2], ["Másik lap\n# 2\nKettő"])

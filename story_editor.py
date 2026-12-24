@@ -5,19 +5,23 @@ import re
 import sqlite3
 import threading
 import tkinter as tk
+from functools import partial
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
+import story_ai
+import story_batch
 from library import DATA, text
 from scan_tools import Page, read_pages
-from story_book import Book, LINK, NUMBER, TRIAL, targets
+from story_batch_window import BookProofreading
+from story_book import Book, CHOICE_LETTERS, LINK, NUMBER, TRIAL, targets
 from story_icons import SUMMARY
 from story_markup import blocks, format_rows, inspect_block
 from story_ocr import incomplete_links, rescan_link, scan_book, scan_region
 from story_preview import RegionReview, ScanPreview, SourceReview
-from story_review import BookReview, SectionReview, unknown_blocks
+from story_review import BookReview, PageReview, SectionReview, unknown_blocks
 
 
 class LinkReview(ctk.CTkToplevel):
@@ -65,18 +69,104 @@ class LinkReview(ctk.CTkToplevel):
         self.destroy()
 
 
+class DeletePages(ctk.CTkToplevel):
+    def __init__(self, parent, pages, current, dirty):
+        super().__init__(parent)
+        self.title(text("Oldalak törlése", "Delete pages"))
+        self.geometry("610x480")
+        self.minsize(480, 350)
+        self.transient(parent)
+        self.configure(fg_color="#0c2029")
+        self.result = ()
+        self.numbers = sorted(pages)
+        self.draft = current if dirty else None
+        self.bind("<Escape>", lambda _: self.destroy())
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.pack(fill="x", padx=18, pady=(16, 6))
+        self.count = ctk.CTkLabel(header, text="", font=("Segoe UI", 16, "bold"))
+        self.count.pack(side="left")
+        self.all_button = ctk.CTkButton(header, text=text("Összes kijelölése", "Select all"),
+                                        command=self.select_all, fg_color="#196361", hover_color="#217775")
+        self.all_button.pack(side="right")
+        ctk.CTkLabel(self, text=text("Ctrl + kattintás: több oldal   ·   Shift + kattintás: tartomány",
+                                     "Ctrl + click: multiple pages   ·   Shift + click: range"),
+                     text_color="#b8d4dc", anchor="w").pack(fill="x", padx=18)
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(side="bottom", fill="x", padx=18, pady=(10, 16))
+        self.delete = ctk.CTkButton(footer, text=text("Kijelöltek törlése…", "Delete selected…"),
+                                     command=self.confirm, fg_color="#993d48", hover_color="#b14c57")
+        self.delete.pack(side="right")
+        ctk.CTkButton(footer, text=text("Mégse", "Cancel"), width=92, fg_color="transparent",
+                      border_width=1, command=self.destroy).pack(side="left")
+        ctk.CTkLabel(self, text=text("Az eredeti fájlok, a térképek és a kampányok megmaradnak.",
+                                     "Original files, maps and campaigns are kept."),
+                     anchor="w", text_color="#b8d4dc").pack(side="bottom", fill="x", padx=18)
+        panel = ctk.CTkFrame(self, fg_color="#12323c")
+        panel.pack(fill="both", expand=True, padx=18, pady=8)
+        self.rows = tk.Listbox(panel, selectmode="extended", exportselection=False, activestyle="none",
+                               font=("Segoe UI", 12), bg="#12323c", fg="#e1eef1", borderwidth=0,
+                               selectbackground="#236e72", selectforeground="#ffffff", highlightthickness=0)
+        scroll = ctk.CTkScrollbar(panel, command=self.rows.yview)
+        scroll.pack(side="right", fill="y")
+        self.rows.configure(yscrollcommand=scroll.set)
+        self.rows.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        for n in self.numbers:
+            sample = " ".join(pages[n].split())[:64]
+            self.rows.insert("end", text("  {}. oldal    ·    {}", "  Page {}    ·    {}").format(n, sample))
+        position = self.numbers.index(current)
+        self.rows.selection_set(position)
+        self.rows.selection_anchor(position)
+        self.rows.activate(position)
+        self.rows.see(position)
+        self.rows.bind("<<ListboxSelect>>", self.update_count)
+        self.bind("<Control-a>", self.select_all)
+        self.update_count()
+        self.grab_set()
+
+    def update_count(self, _event=None):
+        count = len(self.rows.curselection())
+        self.count.configure(text=text("Kijelölve: {} / {}", "Selected: {} / {}").format(count, len(self.numbers)))
+        self.delete.configure(state="normal" if count else "disabled")
+
+    def select_all(self, _event=None):
+        self.rows.selection_set(0, "end")
+        self.update_count()
+        return "break"
+
+    def confirm(self):
+        selected = tuple(self.numbers[i] for i in self.rows.curselection())
+        if not selected:
+            return
+        if len(selected) == len(self.numbers):
+            question = text("Törlöd a kötet összes oldalát ({} oldal)?",
+                            "Delete every page in the book ({} pages)?").format(len(selected))
+        else:
+            numbers = ", ".join(map(str, selected[:12])) + ("…" if len(selected) > 12 else "")
+            question = text("Törlöd a kijelölt oldalakat ({} db)?", "Delete the selected pages ({})?").format(
+                len(selected)) + "\n" + numbers
+        question += text("\n\nA felismert szöveg, a kézi javítások és a kiemelések törlődnek. "
+                         "A törlés nem vonható vissza.",
+                         "\n\nRecognized text, manual edits and highlights will be removed. This cannot be undone.")
+        if self.draft in selected:
+            question += text("\nA megnyitott oldal nem mentett módosításai is elvesznek.",
+                             "\nUnsaved edits on the open page will also be lost.")
+        if messagebox.askyesno(self.title(), question, default="no", icon="warning", parent=self):
+            self.result = selected
+            self.destroy()
+
+
 class Editor(ctk.CTkFrame):
     COLORS = {"mint": ("#63d4b4", "#175749"), "blue": ("#75bcfa", "#204f79"),
               "violet": ("#c3a3ff", "#583e78"), "amber": ("#ffcb70", "#68491c"),
               "rose": ("#ff8e94", "#763b4d")}
     ROLES = {text("Összefoglaló", "Recap"): "summary", text("Történetszöveg", "Plain text"): "plain",
              text("Részcím", "Heading"): "heading",
-             **{text("Választás", "Choice") + " " + letter: letter for letter in "ABCDEF"},
+             **{text("Választás", "Choice") + " " + letter: letter for letter in CHOICE_LETTERS},
              text("Kudarc", "Failure"): "failure", text("Siker → cél", "Success → target"): "success",
              text("Lapozás → cél", "Go to → target"): "link", text("Vissza a hajóra", "Return to ship"): "ship"}
     STYLES = {
-        **{"branch_" + letter: (bg, "#e6f2f4") for letter, bg in zip("ABCDEF",
-            ("#163b39", "#253552", "#3f3052", "#463622", "#3d303a", "#243e4a"))},
+        **{"branch_" + letter: (bg, "#e6f2f4") for letter, bg in zip(CHOICE_LETTERS,
+            ("#163b39", "#253552", "#3f3052", "#463622", "#3d303a", "#243e4a") * 3)},
         "option": (None, "#ffffff"), "header": ("#234651", "#ffce80"),
         "summary": ("#143f40", "#93e0d3"), "trial": ("#433728", "#ffd07c"),
         "failure": ("#593238", "#ffc0b4"), "normal": ("#593238", "#ffbbb0"),
@@ -117,8 +207,25 @@ class Editor(ctk.CTkFrame):
         self.back = ctk.CTkButton(top, width=40, text="‹", command=lambda: self.step(-1))
         self.back.pack(side="right")
         ctk.CTkLabel(top, text=text("Oldal", "Page")).pack(side="right", padx=10)
-        self.info = ctk.CTkLabel(self, text="", text_color="#b8d4dc", anchor="w", justify="left", wraplength=755)
-        self.info.pack(fill="x", padx=16, pady=(2, 4))
+        status = ctk.CTkFrame(self, fg_color="transparent")
+        status.pack(fill="x", padx=14, pady=(3, 6))
+        self.delete_button = ctk.CTkButton(status, text=text("Oldalak törlése…", "Delete pages…"),
+                                           command=self.delete_pages, fg_color="transparent", border_width=1,
+                                           border_color="#9c525d", text_color="#ffb4bb", hover_color="#593238")
+        self.delete_button.pack(side="right", padx=(10, 0))
+        self.ai_button = ctk.CTkButton(status, text=text("AI-javítás…", "Proofread with AI…"), width=126,
+                                       command=self.proofread, fg_color="#196361", hover_color="#217775")
+        self.ai_button.pack(side="right")
+        self.batch_button = ctk.CTkButton(status, text=text("AI · Teljes kötet…", "AI · Entire book…"), width=132,
+                                          command=self.proofread_book, fg_color="#214757", hover_color="#305f70")
+        self.batch_button.pack(side="right", padx=(6, 8))
+        self.ai_model = ctk.CTkOptionMenu(status, values=list(story_ai.MODELS), width=134,
+                                         fg_color="#215365", button_color="#286276")
+        self.ai_model.set(story_ai.MODEL)
+        self.ai_model.pack(side="right", padx=(6, 0))
+        self.info = ctk.CTkLabel(status, text="", text_color="#b8d4dc", anchor="w", justify="left", wraplength=340)
+        self.info.pack(side="left", fill="x", expand=True)
+        status.bind("<Configure>", self.resize_status)
         foot = ctk.CTkFrame(self, fg_color="transparent")
         foot.pack(side="bottom", fill="x", padx=14, pady=10)
         self.review = ctk.CTkCheckBox(foot, text=text("Ellenőriztem az oldalt", "Page verified"),
@@ -206,6 +313,12 @@ class Editor(ctk.CTkFrame):
         self.preview.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         self.reload(initial)
 
+    def resize_status(self, event):
+        # Resize against the parent, never the label's own requested width.
+        width = max(180, min(660, self.info._reverse_widget_scaling(event.width) - 576))
+        if self.info.cget("wraplength") != width:
+            self.info.configure(wraplength=width)
+
     def help(self):
         messagebox.showinfo(text("Szerkesztési útmutató", "Editing guide"), text(
             "A felső listában egy részhez vagy választáshoz ugorhatsz. A Blokk kijelölése a hozzá tartozó sorokat is kijelöli.\n\n"
@@ -222,13 +335,47 @@ class Editor(ctk.CTkFrame):
             "Click a target to edit it. Check underlined numbers; ? means a missing number.\n\n"
             "Ctrl+Z: undo    •    Ctrl+S: save"), parent=self.window)
 
-    def reload(self, preferred):
+    def refresh_numbers(self):
         self.numbers = self.book.pages()
         self.first.configure(state="normal")
         self.first.delete(0, "end")
         self.first.insert(0, str(max(self.numbers, default=0)+1))
         self.selector.configure(values=list(map(str, self.numbers)) or ["–"])
+
+    def reload(self, preferred):
+        self.refresh_numbers()
         self.load(preferred if preferred in self.numbers else next(iter(self.numbers), None))
+
+    def delete_pages(self):
+        if self.busy or self.page is None:
+            return
+        try:
+            pages = self.book.transcripts()
+            if self.page not in pages:
+                raise ValueError(text("Az oldallista megváltozott. Nyisd meg újra a kötetet.",
+                                      "The page list changed. Reopen the book."))
+            pages[self.page] = self.contents()[0]
+            previous = self.window.grab_current()
+            dialog = DeletePages(self.window, pages, self.page, self.changed())
+            self.wait_window(dialog)
+            if previous is not None:
+                previous.grab_set()
+            if not dialog.result:
+                return
+            self.book.delete_pages(dialog.result)
+        except (ValueError, sqlite3.Error) as exc:
+            messagebox.showerror(self.window.title(), str(exc), parent=self.window)
+            return
+        self.refresh_numbers()
+        if self.page in self.numbers:
+            # Removing other pages must not discard the open draft or its undo history.
+            self.other_sections = self.book.other_sections(self.page)
+            self.info.configure(text=self.page_hint)
+            self.highlight()
+            self.controls()
+        else:
+            following = next((n for n in self.numbers if n > self.page), None)
+            self.load(following or (self.numbers[-1] if self.numbers else None))
 
     def load(self, number):
         self.page = number
@@ -249,7 +396,6 @@ class Editor(ctk.CTkFrame):
             self.saved = body, bool(checked)
             self.checked.set(bool(checked))
             self.editor.insert("1.0", body)
-            self.editor._textbox.edit_reset()
             self.editor._textbox.mark_set("insert", "1.0")
             self.editor._textbox.yview_moveto(0)
             self.saved_marks = self.book.marks(number)
@@ -266,6 +412,7 @@ class Editor(ctk.CTkFrame):
         self.saved_source = self.source
         self.saved_image = self.original
         self.info.configure(text=self.page_hint)
+        self.editor._textbox.edit_reset()
         self.editor._textbox.edit_modified(False)
         self.highlight()
         self.paint()
@@ -524,9 +671,11 @@ class Editor(ctk.CTkFrame):
         self.preview.source_state(ready, self.source != self.saved_source)
         self.update_dirty()
         self.view.configure(state="normal" if ready and self.original else "disabled")
+        self.ai_button.configure(state="normal" if ready and self.original else "disabled")
         self.repair_button.configure(state="normal" if ready and self.broken else "disabled")
         self.section_button.configure(state="normal" if ready and self.unknown else "disabled")
-        for widget in (self.selector, self.editor, self.review, self.save_button, self.check_button,
+        for widget in (self.selector, self.editor, self.review, self.save_button, self.check_button, self.delete_button,
+                       self.batch_button, self.ai_model,
                        *self.tool_buttons, *self.route_buttons):
             widget.configure(state="normal" if ready else "disabled")
         self.first.configure(state="disabled" if self.busy else "normal")
@@ -644,13 +793,91 @@ class Editor(ctk.CTkFrame):
             return
         self.start_read("region", scan_region, self.preview.box, (self.page, self.contents()[0], first, last, previous))
 
+    def proofread_book(self):
+        if self.busy or self.page is None:
+            return
+        if self.changed():
+            question = text("A kötet feldolgozása mentett oldalakkal működik. Mented az aktuális módosításokat?",
+                            "Book proofreading uses saved pages. Save your current changes first?")
+            if not messagebox.askyesno(self.window.title(), question, parent=self.window, default="no") or not self.save():
+                return
+        previous = self.window.grab_current()
+        dialog = BookProofreading(self.window, self.book, self.ai_model.get())
+        self.wait_window(dialog)
+        self.ai_model.set(dialog.model_picker.get())
+        if previous is not None:
+            previous.grab_set()
+        item = dialog.selected
+        if item is not None:
+            try:
+                with self.book.connect() as db:
+                    story_batch.check_current(db, item.job)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                self.reload(self.page)
+                messagebox.showerror(self.window.title(), str(exc), parent=self.window)
+                return
+            self.reload(item.job.number)
+            self.review_ai(item.job.number, item.job.body, item.suggestion, item.notes)
+        elif dialog.saved:
+            self.reload(self.page)
+
+    def proofread(self):
+        if self.busy or self.page is None or self.original is None:
+            return
+        if self.marks():
+            messagebox.showinfo(self.window.title(), text(
+                "A teljes oldal cseréje törölné a kézi kiemeléseket. Csak kiemelés nélküli oldal javítható AI-val.",
+                "Replacing this page would clear manual highlights. AI proofreading requires an unmarked page."),
+                parent=self.window)
+            return
+        model = self.ai_model.get()
+        selection = self.page, self.contents()[0]
+        try:
+            estimate = story_ai.price_range([selection[1]], model)
+        except OSError as exc:
+            messagebox.showerror(self.window.title(), str(exc), parent=self.window)
+            return
+        question = text(
+            "Elküldöd a(z) {}. oldal képét és a szerkesztőben látható szövegét az OpenAI-nak ({})? "
+            "A nem mentett javítások is szerepelnek benne.\n\nCsak ezt az oldalt küldjük. "
+            "Becsült díj: {}. Ez nem költési korlát. Csak akkor folytasd, ha jogosult vagy a feltöltésre. "
+            "A javaslatot mentés előtt átnézheted.",
+            "Send the scan and current text of page {} to OpenAI ({})? This includes unsaved edits.\n\n"
+            "Only this page will be sent. Estimated cost: {} (not a cap). Continue only if you have permission to upload. "
+            "You can review the suggestion before saving.").format(self.page, model, estimate)
+        if not messagebox.askyesno(text("AI-javítás", "AI proofreading"), question, default="no", parent=self.window):
+            return
+        self.start_read("ai", partial(story_ai.proofread, model=model), selection, selection)
+
+    def review_ai(self, page, draft, suggestion, notes):
+        if not suggestion or self.page != page or self.contents()[0] != draft:
+            return
+        grab = self.window.grab_current()
+        dialog = PageReview(self.window, page, draft, suggestion, notes)
+        self.wait_window(dialog)
+        if grab is not None:
+            grab.grab_set()
+        if not dialog.result or self.page != page or self.contents()[0] != draft or self.marks():
+            return
+        editor = self.editor._textbox
+        editor.edit_separator()
+        editor.replace("1.0", "end-1c", dialog.result)
+        editor.edit_separator()
+        editor.mark_set("insert", "1.0")
+        editor.see("insert")
+        self.checked.set(False)
+        self.preview.clear()
+        self.info.configure(text=text("AI-javaslat átvéve. Ellenőrizd a számokat mentés előtt. Ctrl+Z: visszavonás.",
+                                      "Suggestion applied. Check numbers before saving. Ctrl+Z: undo."))
+
     def start_read(self, kind, recognize, selection, context):
         self.busy = True
         self.cancel.clear()
         self.controls()
         self.repair_hint = self.info.cget("text")
-        self.info.configure(text=text("A kijelölt rész felismerése helyben…", "Reading the selected area offline…"))
-        source = self.source
+        self.info.configure(text=text("OpenAI · Az oldal ellenőrzése…", "OpenAI · Checking page…") if kind == "ai"
+                            else text("A kijelölt rész felismerése helyben…", "Reading the selected area offline…"))
+        source = self.original if kind == "ai" else self.source
 
         def work():
             try:
@@ -798,14 +1025,11 @@ class Editor(ctk.CTkFrame):
             self.busy = False
             if kind == "done":
                 self.reload(value)
-            elif kind in ("link", "region"):
+            elif kind in ("link", "region", "ai"):
                 self.controls()
                 self.info.configure(text=self.repair_hint)
                 if not self.cancel.is_set():
-                    if kind == "link":
-                        self.review_link(*value)
-                    else:
-                        self.review_region(*value)
+                    {"link": self.review_link, "region": self.review_region, "ai": self.review_ai}[kind](*value)
             else:
                 self.controls()
                 self.info.configure(text=value or text("Megszakítva.", "Cancelled."))

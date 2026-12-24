@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from library import text
-from story_book import LINK
+from story_book import CHOICE_LETTERS, LINK
 from story_icons import SUMMARY, symbols
 
 
@@ -43,7 +43,8 @@ def columns(image):
     start, end = round(w*.40), round(w*.60)
     split = start + int(density[start:end].argmin())
     for left, right in ((round(.01*w), split), (split, round(.99*w))):
-        crop = gray.crop((left, round(.014*h), right, round(.887*h)))
+        # Include the last lines of both columns, but not the printed page number.
+        crop = gray.crop((left, round(.014*h), right, round(.952*h)))
         yield ImageOps.expand(crop, border=30, fill=255)
 
 
@@ -172,7 +173,7 @@ def read_numbers(process, image, bands):
         draw.text((365, i*95+10), "rész", fill=0, font=font)
     numbers = {}
     for row in recognize(process, strip):
-        matches = re.findall(r"\b[HR]?\d{1,4}\b", row["t"])
+        matches = re.findall(r"\b[FHR]?\d{1,4}\b", row["t"])
         if len(matches) == 1:
             numbers[row["y"] // 95] = matches[0]
     return {band[0]: numbers[i] for i, band in enumerate(bands) if i in numbers}
@@ -190,7 +191,7 @@ def mark_summaries(lines, icons):
             if line["x"] < marker[2]:
                 value = re.sub(r"^(?:IQ|\[Q|Q\]|C\))\s+", "", value)
         elif (previous is None or not 29 <= y-previous <= 74 or
-              re.match(r"^(?:#|[A-F]\.|[A-ZÁÉŐÚÜŰ]{3,}\b|Kudarc:|\(?Lapozz|\d+[.,]\d+)", value)):
+              re.match(rf"^(?:#|[{CHOICE_LETTERS}]\.|[A-ZÁÉŐÚÜŰ]{{3,}}\b|Kudarc:|\(?Lapozz|\d+[.,]\d+)", value)):
             previous = None
             yield y, value
             continue
@@ -204,11 +205,12 @@ def markup(lines, image, process):
     icons = list(symbols(image))
     heights = {line["y"]: line["h"] for line in lines}
     for y, value in mark_summaries(sorted(lines, key=lambda row: row["y"]), icons):
-        heading = re.fullmatch(r"([HR]?\d{1,4})[.,]\s*(\d{1,3})", value)
+        heading = re.fullmatch(r"([FHR]?\d{1,4})[.,]\s*(\d{1,3})", value)
         if heading:
             value = "# " + ".".join(heading.groups())
-        elif heights[y] >= 53 and re.fullmatch(r"[HR]?\d{1,4}\s*\D{0,2}", value):
-            value = "# " + re.match(r"[HR]?\d+", value)[0]
+        elif re.fullmatch(r"F\d{1,4}", value) or (
+                heights[y] >= 53 and re.fullmatch(r"[FHR]?\d{1,4}\s*\D{0,2}", value)):
+            value = "# " + re.match(r"[FHR]?\d+", value)[0]
         entries.append((y, value))
     bands = list(heading_bands(image))
     # On a skewed page a nearby line can touch the heading band. Use the

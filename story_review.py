@@ -3,6 +3,7 @@
 import re
 import tkinter as tk
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 import customtkinter as ctk
 
@@ -114,6 +115,61 @@ def unknown_blocks(body):
         match = HEADER.fullmatch(rows[start].strip())
         if match and match[1] == "?" and any(row.strip() for row in rows[start+1:end]):
             yield UnknownBlock(start + 1, rows[start], tuple(rows[start+1:end]))
+
+
+class PageReview(ctk.CTkToplevel):
+    """Compare a single proposal. Only the editor can apply it to its draft."""
+
+    def __init__(self, parent, page, before, after, notes):
+        super().__init__(parent)
+        self.result = None
+        self.title(text("AI-javítás · {}. oldal", "AI proofreading · Page {}").format(page))
+        self.transient(parent)
+        self.geometry("980x660")
+        self.minsize(650, 420)
+        self.configure(fg_color="#0c2029")
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.columnconfigure((0, 1), weight=1, uniform="draft")
+        self.rowconfigure(1, weight=1)
+        boxes = []
+        for i, (label, body, color) in enumerate((
+                (text("Jelenlegi szöveg", "Current text"), before, "#61383e"),
+                (text("AI-javaslat", "AI suggestion"), after, "#19594e"))):
+            ctk.CTkLabel(self, text=label, font=("Segoe UI", 16, "bold"), text_color="#e1eef1").grid(
+                row=0, column=i, sticky="w", padx=16, pady=(12, 6))
+            box = ctk.CTkTextbox(self, wrap="word", font=("Segoe UI", 15), fg_color="#102b35",
+                                 text_color="#e1eef1", border_spacing=10)
+            box.grid(row=1, column=i, sticky="nsew", padx=(16, 4) if not i else (4, 16))
+            box.insert("1.0", body)
+            box.tag_config("change", background=color)
+            box.configure(state="disabled")
+            boxes.append(box)
+        for op, a, b, c, d in SequenceMatcher(None, before.split("\n"), after.split("\n"), autojunk=False).get_opcodes():
+            if op != "equal":
+                boxes[0].tag_add("change", f"{a+1}.0", f"{b+1}.0")
+                boxes[1].tag_add("change", f"{c+1}.0", f"{d+1}.0")
+        if notes:
+            warnings = ctk.CTkTextbox(self, height=82, wrap="word", fg_color="#342e24", text_color="#ffd888")
+            warnings.grid(row=2, column=0, columnspan=2, sticky="ew", padx=16, pady=(8, 0))
+            warnings.insert("1.0", text("Ellenőrizd a képen:\n", "Check against the scan:\n") + "\n".join(notes))
+            warnings.configure(state="disabled")
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.grid(row=3, column=0, columnspan=2, sticky="ew", padx=16, pady=14)
+        ctk.CTkButton(bar, text=text("Elvetés", "Discard"), width=88, command=self.destroy,
+                      fg_color="#214757").pack(side="left")
+        self.apply_button = ctk.CTkButton(bar, text=text("Átvétel a szerkesztőbe", "Use in editor"),
+                                          fg_color="#1b7059", hover_color="#26826b",
+                                          state="normal" if before != after else "disabled",
+                                          command=lambda: self.accept(after))
+        self.apply_button.pack(side="right")
+        hint = (text("A kötetet csak a Mentés módosítja.", "Save to update the book.") if before != after
+                else text("Nem változott a szöveg.", "No text changes."))
+        ctk.CTkLabel(bar, text=hint, text_color="#b8d4dc").pack(side="right", padx=14)
+        self.grab_set()
+
+    def accept(self, value):
+        self.result = value
+        self.destroy()
 
 
 class SectionReview(ctk.CTkToplevel):

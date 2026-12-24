@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from atlas import Atlas, read_settings
-from displays import Monitor, TableSettings, launcher_table, visible_area
+from atlas import Atlas, read_frame, read_settings
+from displays import Monitor, TableSettings, launcher_table, map_area, visible_area
 from library import deleted_pages, local_pages, missing_pages, restore_map, text, trash_map
 from map_editor import MapEditor
 from world import import_overview, regions
@@ -355,6 +355,57 @@ class AtlasTests(unittest.TestCase):
         self.assertEqual(visible_area(Monitor("other", area, area), saved), area)
         with patch.dict(os.environ, KERET_TABLE_SCREEN='{"device":'):
             self.assertEqual(launcher_table(), {})
+
+    def test_fullscreen_area_stays_inside_calibration(self):
+        area = (-1200, 40, 1100, 700)
+        self.assertEqual(map_area(area, (100, 0, 100)), area)
+        self.assertEqual(map_area(area, (80, 50, 50)), (-1090, 110, 880, 560))
+        self.assertEqual(map_area(area, (50, 100, 0)), (-650, 40, 550, 350))
+        self.assertEqual(map_area((0, 0, 101, 99), (25, 100, 100)), (76, 74, 25, 25))
+
+    def test_fullscreen_map_size_and_position_are_independent_of_zoom_and_window(self):
+        bounds = (0, 0, 1000, 700)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, KERET_ROOT=folder, KERET_TABLE_SCREEN="{}"), \
+                patch("displays.monitors", return_value=[Monitor("test", bounds, bounds, True)]):
+            root = Path(folder)
+            settings = root / "settings.json"
+            settings.write_text('{"fullscreen_map": [0, 110, false]}', encoding="utf-8")
+            self.assertEqual(read_frame(settings), (100, 50, 50))
+            (root / "maps").mkdir()
+            Image.new("RGB", (320, 180), "teal").save(root / "maps" / "02-03.png")
+            app = Atlas(settings)
+            try:
+                app.update()
+                app.magnify(2)
+                win = app.map_win
+                before = win.winfo_width(), win.winfo_height()
+                app.tabs.set(text("Térkép", "Map"))
+                app.update()
+                self.assertEqual(app.frame_controls[1][0].cget("state"), "disabled")
+                for (slider, _), fraction in zip(app.frame_controls, (1/3, 1, 0)):
+                    canvas = slider.winfo_children()[0]
+                    canvas.event_generate("<Button-1>", x=round(canvas.winfo_width()*fraction), y=6)
+                    canvas.event_generate("<ButtonRelease-1>")
+                    app.update()
+                self.assertEqual(read_frame(settings), (50, 100, 0))
+                self.assertEqual((win.winfo_width(), win.winfo_height()), before)
+                app.toggle_screen()
+                app.update()
+                self.assertEqual((win.winfo_width(), win.winfo_height()), (500, 350))
+                self.assertEqual((win.winfo_x(), win.winfo_y()), (500, 0))
+                app.adjust_frame(0, 80)
+                app.update()
+                self.assertEqual((win.winfo_width(), win.winfo_height()), (800, 560))
+                self.assertEqual(app.zoom, 2)
+                app.reset_frame()
+                app.update()
+                self.assertEqual((win.winfo_width(), win.winfo_height()), bounds[2:])
+                self.assertEqual(read_frame(settings), (100, 50, 50))
+                app.toggle_screen()
+                app.update()
+                self.assertEqual((win.winfo_width(), win.winfo_height()), before)
+            finally:
+                self.close_atlas(app)
 
     def test_page_and_ship(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, KERET_ROOT=folder, KERET_TABLE_SCREEN="{}"):

@@ -11,7 +11,8 @@ from story_icons import AUTHORS, SUMMARY
 
 NUMBER = r"[A-Z]?\d{1,4}(?:\.\d{1,3})?"
 HEADER = re.compile(rf"^#\s*({NUMBER}|\?)(?:\s+\[({'|'.join(AUTHORS)})\])?\s*$")
-CHOICE = re.compile(r"^([A-F])\.[ \t]+(\S.*)$", re.M)
+CHOICE_LETTERS = "ABCDEFGHIJKLMNO"
+CHOICE = re.compile(rf"^([{CHOICE_LETTERS}])\.[ \t]+(\S.*)$", re.M)
 LINK = re.compile(rf"\b(?:lapozz|folytasd)\s+(?:az?\s+)?({NUMBER})(?!\w|[.,]\s*(?:\d|[IlO]\s*-))", re.I)
 # Scanned lines sometimes lose either "Térj" or "vissza a". A ship mention alone is not a command.
 RETURN = re.compile(r"\b(?:térj(?:etek)?\s+(?:vissza\s+)?(?:a\s+)?|vissza\s+a\s+)hajóra\b", re.I)
@@ -220,6 +221,9 @@ class Book:
                 CREATE TABLE IF NOT EXISTS page_marks (
                     page INTEGER, color TEXT, first TEXT, last TEXT,
                     PRIMARY KEY(page, color, first));
+                CREATE TABLE IF NOT EXISTS ai_reviews (
+                    page INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL,
+                    suggestion TEXT NOT NULL, notes TEXT NOT NULL, model TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS stories (
                     id TEXT PRIMARY KEY, page INTEGER, body TEXT, checked INTEGER);
                 CREATE TABLE IF NOT EXISTS links (story TEXT, target TEXT);
@@ -233,6 +237,9 @@ class Book:
                     campaign INTEGER NOT NULL, revision INTEGER NOT NULL, stamp TEXT NOT NULL,
                     section TEXT, entry TEXT NOT NULL, PRIMARY KEY(campaign, revision));
             """)
+            # Before model selection every cached proposal came from GPT-4.1 mini.
+            if not any(row[1] == "model" for row in db.execute("PRAGMA table_info(ai_reviews)")):
+                db.execute("ALTER TABLE ai_reviews ADD COLUMN model TEXT NOT NULL DEFAULT 'gpt-4.1-mini'")
             yield db
 
     @staticmethod
@@ -252,6 +259,7 @@ class Book:
             raise ValueError(text("Hibás oldalszám.", "Invalid page range."))
         with self.connect() as db:
             if replace and len(pages) == 1:
+                db.execute("DELETE FROM ai_reviews WHERE page=?", (first,))
                 db.execute("DELETE FROM page_marks WHERE page=?", (first,))
                 db.execute("DELETE FROM pages WHERE page=?", (first,))
             for number, (page, body) in enumerate(zip(pages, transcripts), first):
@@ -261,6 +269,22 @@ class Book:
                 except sqlite3.IntegrityError as exc:
                     raise ValueError(text("A(z) {}. oldal már megvan. Nem írtuk felül.",
                                           "Page {} already exists. Nothing overwritten.").format(number)) from exc
+            self.rebuild(db)
+
+    def delete_pages(self, numbers):
+        """Remove only the selected transcripts and marks, preserving printed page numbers."""
+        rows = [(n,) for n in set(numbers)]
+        if not rows:
+            return
+        if any(type(n) is not int or n < 1 for n, in rows):
+            raise ValueError(text("Hibás oldalszám.", "Invalid page number."))
+        with self.connect() as db:
+            deleted = db.executemany("DELETE FROM pages WHERE page=?", rows)
+            if deleted.rowcount != len(rows):
+                raise ValueError(text("Az oldallista megváltozott. Nyisd meg újra a kötetet.",
+                                      "The page list changed. Reopen the book."))
+            db.executemany("DELETE FROM page_marks WHERE page=?", rows)
+            db.executemany("DELETE FROM ai_reviews WHERE page=?", rows)
             self.rebuild(db)
 
     def marks(self, page):
@@ -283,6 +307,11 @@ class Book:
             else:
                 # External edits without updated ranges must not colour unrelated text.
                 db.execute("DELETE FROM page_marks WHERE page=? AND EXISTS "
+                           "(SELECT 1 FROM pages WHERE page=? AND body<>?)", (page, page, body))
+            if source is not None or checked or marks:
+                db.execute("DELETE FROM ai_reviews WHERE page=?", (page,))
+            else:
+                db.execute("DELETE FROM ai_reviews WHERE page=? AND EXISTS "
                            "(SELECT 1 FROM pages WHERE page=? AND body<>?)", (page, page, body))
             db.execute("UPDATE pages SET body=?, checked=? WHERE page=?", (body, checked, page))
             self.rebuild(db)

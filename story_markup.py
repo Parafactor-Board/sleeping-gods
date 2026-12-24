@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 from library import text
-from story_book import (FAILURE, HEADER, LINK, NUMBER, RETURN, SUCCESS, TRIAL, branch_ranges,
+from story_book import (CHOICE_LETTERS, FAILURE, HEADER, LINK, NUMBER, RETURN, SUCCESS, TRIAL, branch_ranges,
                         failure_modes, routes, shared_penalty)
 from story_icons import SUMMARY
 from story_ocr import incomplete_links
@@ -116,7 +116,7 @@ def format_rows(value, role):
         raise ValueError(text("A részcímet hagyd ki a kijelölésből.", "Exclude section headings."))
     for row in lines[1:]:
         line = row.lstrip()
-        if (re.match(r"[A-F]\.(?:\s|$)", line) or TRIAL.match(line) or RETURN.match(line)
+        if (re.match(rf"[{CHOICE_LETTERS}]\.(?:\s|$)", line) or TRIAL.match(line) or RETURN.match(line)
                 or re.match(r"(?i)\(?\s*(?:lapozz|folytasd)\b|kudarc\s*:", line)
                 or (line.startswith("[könyv]") and role not in ("plain", "summary"))):
             raise ValueError(text("Egyszerre egy választást vagy utasítást jelölj ki.",
@@ -125,7 +125,8 @@ def format_rows(value, role):
         if len(lines) < 2 or any(not line.strip() for line in lines):
             raise ValueError(text("Egy bekezdés összetartozó sorait jelöld ki.", "Select lines of a single paragraph."))
         return " ".join(line.strip() for line in lines if line.strip())
-    clean = [re.sub(r"^(?:[A-F]\.\s+|\[könyv\]\s*|(?i:Kudarc)\s*:\s*)", "", line, count=1) for line in lines]
+    clean = [re.sub(rf"^(?:[{CHOICE_LETTERS}]\.\s+|\[könyv\]\s*|(?i:Kudarc)\s*:\s*)", "", line, count=1)
+             for line in lines]
     if role == "summary":
         return "\n".join(SUMMARY + line if line.strip() else line for line in clean)
     if role == "plain":

@@ -1,9 +1,12 @@
-"""Speech engine configuration and preview for the story reader."""
+"""Speech engine configuration and preview for the story reader.
+
+Keys, server addresses and the Azure region are only shown here: the launcher holds them for every game.
+"""
 
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 
 import customtkinter as ctk
 
@@ -14,9 +17,7 @@ from library import text
 SAME_VOICE = text("A mesélő hangja", "Same as narrator")
 SAME_SPEAKER = text("Az első szereplő hangja", "Same as first speaker")
 LABELS = {
-    "url": text("Hangszerver címe", "Server URL"),
     "models_dir": text("Hangmodellek mappája", "Voice model folder"),
-    "region": text("Régió", "Region"),
     "model": text("Modell", "Model"),
 }
 
@@ -34,7 +35,6 @@ class VoiceSettings(ctk.CTkToplevel):
         self.grab_set()
         self.speeds = tk.DoubleVar(self)
         self.consent = tk.BooleanVar(self)
-        self.key = tk.StringVar(self)
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=20, pady=(18, 12))
         ctk.CTkLabel(header, text=text("Hangmotor", "Speech engine"), font=("Segoe UI", 17, "bold")).pack(side="left")
@@ -63,14 +63,14 @@ class VoiceSettings(ctk.CTkToplevel):
         self.build()
 
     def build(self):
-        height = {"windows": 392, "piper": 436, "openai_compat": 574}.get(self.engine, 532)
+        height = {"windows": 392, "piper": 436, "openai_compat": 532, "openai": 516, "elevenlabs": 516,
+                  "google": 478}.get(self.engine, 492)
         self.geometry(f"630x{height}")
         for child in self.form.winfo_children():
             child.destroy()
         cfg = self.profiles.get(self.engine)
-        self.fields = {}
-        self.key.set("")
-        self.consent.set(cfg.get("consent", False))
+        self.fields, self.remote, self.endpoint = {}, None, ""
+        self.consent.set(self.engine not in speech.LOCAL and speech.permitted(self.engine, cfg))
         self.speeds.set(cfg["speed"])
         self.status.configure(text="")
 
@@ -88,27 +88,14 @@ class VoiceSettings(ctk.CTkToplevel):
             row = len(self.fields)
             label(row, title)
             var = self.fields[name] = tk.StringVar(self, cfg[name])
-            if name == "url":
-                var.trace_add("write", self.server_changed)
             span = 1 if name == "models_dir" else 2
             ctk.CTkEntry(self.form, textvariable=var).grid(row=row, column=1, columnspan=span, sticky="ew",
                                                           padx=(0, 14), pady=6)
             if name == "models_dir":
                 self.browse_button = extra(row, text("Tallózás…", "Browse…"), self.browse)
         if self.engine not in speech.LOCAL:
-            label(2, text("API-kulcs / jelszó", "API key / password"))
-            ctk.CTkEntry(self.form, textvariable=self.key, show="•", exportselection=False).grid(
-                row=2, column=1, padx=(0, 14), pady=6, sticky="ew")
-            self.forget_button = extra(2, text("Kulcs törlése", "Forget key"), self.forget)
-            note = text("Mentéskor a kulcs a Windows kulcstárába kerül. Üresen a mentett kulcs érvényes.",
-                        "Save stores the key in Windows Credential Manager. Leave blank to reuse it.")
-            if self.engine == "openai":
-                note += text(" A térképkészítővel közös OpenAI-kulcs.", " Shared with the map builder.")
-            if self.engine in speech.CUSTOM:
-                note += text(" A kulcs opcionális, és csak ehhez a címhez tartozik.",
-                             " The key is optional and specific to this URL.")
-            ctk.CTkLabel(self.form, text=note, wraplength=485, anchor="w", justify="left").grid(
-                row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 6))
+            self.remote = ctk.CTkLabel(self.form, text=self.connection(), wraplength=550, anchor="w", justify="left")
+            self.remote.grid(row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=6)
         label(4, text("Mesélő", "Narrator"))
         self.voice = ctk.CTkComboBox(self.form, values=[])
         self.voice.set(cfg["voice"])
@@ -152,15 +139,39 @@ class VoiceSettings(ctk.CTkToplevel):
         if self.engine in speech.LOCAL or self.engine == "openai":
             self.fetch()
 
-    def server_changed(self, *_):
-        self.stop()
+    def connection(self):
+        """What the launcher's store holds for this engine right now."""
+        lines, self.endpoint = [], ""
+        try:
+            if self.engine in speech.CUSTOM:
+                self.endpoint = speech.address(self.engine)
+                lines.append(text("Hangszerver: ", "Speech server: ") + self.endpoint)
+            elif self.engine == "azure":
+                lines.append(text("Régió: ", "Region: ") + speech.region())
+        except ValueError as exc:
+            lines.append(str(exc))
+        optional = self.engine in speech.CUSTOM
+        if key_store.load(self.engine):
+            lines.append(text("API-kulcs: megadva", "API key: set"))
+        else:
+            lines.append(text("API-kulcs: nincs megadva", "API key: not set")
+                         + (text(" (nem kötelező)", " (optional)") if optional else ""))
+        lines.append(text("A kulcsot és a címet {} adhatod meg, minden játék ugyanazt használja.",
+                          "Enter the key and address {}; every game uses the same ones.").format(key_store.WHERE)
+                     + (text(" Távoli szervernél használj HTTPS-t.", " Use HTTPS for a remote server.")
+                        if optional else ""))
+        return "\n".join(lines)
+
+    def server_changed(self):
+        """The consent and the voices are for the server shown in the window, not for a new one in the launcher."""
         self.consent.set(False)
-        self.key.set("")
         self.voice.configure(values=[])
         self.dialogue.configure(values=[SAME_VOICE])
         self.dialogue.set(SAME_VOICE)
         self.reply.configure(values=[SAME_SPEAKER])
         self.reply.set(SAME_SPEAKER)
+        raise ValueError(text("A hangszerver címe megváltozott. Engedélyezd újra a szövegküldést.",
+                              "The speech server address has changed. Allow sending text again."))
 
     def assign_trio(self):
         choices = sorted(self.voice.cget("values"), key=lambda name: not name.startswith("hu"))
@@ -184,6 +195,12 @@ class VoiceSettings(ctk.CTkToplevel):
 
     def settings(self):
         values = {k: v.get() for k, v in self.fields.items()}
+        if self.remote:
+            shown = self.endpoint
+            self.remote.configure(text=self.connection())
+            if self.endpoint != shown:
+                self.server_changed()   # raises: nothing is sent or saved for the new address yet
+            values["endpoint"] = self.endpoint
         dialogue = self.dialogue.get().strip()
         values["dialogue_voice"] = "" if dialogue == SAME_VOICE else dialogue
         reply = self.reply.get().strip()
@@ -199,16 +216,14 @@ class VoiceSettings(ctk.CTkToplevel):
         if self.engine == "piper":
             self.browse_button.configure(state=state)
             self.trio.configure(state=state if len(self.voice.cget("values")) >= 3 else "disabled")
-        elif self.engine not in speech.LOCAL:
-            self.forget_button.configure(state=state)
         self.test.configure(text=text("Leállítás", "Stop") if self.process else text("Hangpróba", "Test voice"),
                             state="normal" if self.process else state)
 
     def fetch(self):
         try:
-            engine, cfg, key = self.engine, self.settings(), self.key.get()
-            if engine not in speech.LOCAL and engine != "openai":
-                speech.check_consent(engine, cfg)
+            engine, cfg = self.engine, self.settings()
+            if engine != "openai":
+                speech.check_consent(engine, speech.target(engine, cfg))
         except ValueError as exc:
             self.status.configure(text=str(exc))
             return
@@ -219,7 +234,7 @@ class VoiceSettings(ctk.CTkToplevel):
 
         def load():
             try:
-                result = speech.voices(engine, cfg, key)
+                result = speech.voices(engine, cfg)
                 results.put((result, ""))
             except speech.VoiceError as exc:
                 results.put(([], str(exc)))
@@ -253,7 +268,7 @@ class VoiceSettings(ctk.CTkToplevel):
         try:
             cfg = self.settings()
             sample = speech.REPLY_SAMPLE if cfg["reply_voice"] else speech.SAMPLE
-            self.process = speech.start(self.engine, cfg, sample, self.key.get())
+            self.process = speech.start(self.engine, cfg, sample)
         except (OSError, ValueError) as exc:
             self.status.configure(text=str(exc))
             return
@@ -280,27 +295,11 @@ class VoiceSettings(ctk.CTkToplevel):
         self.status.configure(text="")
         self.buttons()
 
-    def forget(self):
-        prompt = text("Törlöd a mentett kulcsot a Windowsból?", "Remove the saved key from Windows?")
-        if self.engine == "openai":
-            prompt += text("\nA térképkészítő is ezt használja.", "\nThe map builder also uses this key.")
-        if not messagebox.askyesno(self.title(), prompt, default="no", parent=self):
-            return
-        try:
-            key_store.forget(speech.credential(self.engine, self.settings()))
-        except (ValueError, OSError):
-            self.status.configure(text=text("A kulcs törlése sikertelen.", "Could not remove the key."))
-            return
-        self.key.set("")
-        self.status.configure(text=text("A mentett kulcs törölve.", "Saved key removed."))
-
     def save(self):
         try:
             cfg = self.settings()
             if self.engine != "windows" and cfg.get("consent", True) and not cfg["voice"]:
                 raise ValueError(text("Válassz hangot.", "Choose a voice."))
-            if self.engine not in speech.LOCAL and self.key.get().strip():
-                key_store.save(self.key.get().strip(), speech.credential(self.engine, cfg))
             self.profiles.save(self.engine, cfg)
         except (OSError, ValueError) as exc:
             self.status.configure(text=str(exc))
@@ -312,5 +311,4 @@ class VoiceSettings(ctk.CTkToplevel):
 
     def destroy(self):
         self.stop()
-        self.key.set("")
         super().destroy()

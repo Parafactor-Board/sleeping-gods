@@ -1,6 +1,6 @@
 {
   "id": "sleeping-gods",
-  "version": "26.12.20002",
+  "version": "26.12.24001",
   "repo": "Parafactor-Board/sleeping-gods",
   "name": {"hu": "Szunnyadó istenek", "en": "Sleeping Gods"},
   "description": {
@@ -9,6 +9,24 @@
   },
   "icon": "icon.png",
   "status": "library.py",
+  "services": [
+    {"id": "openai", "name": "OpenAI", "fields": [
+      {"id": "key", "label": {"hu": "API-kulcs", "en": "API key"}, "secret": true}]},
+    {"id": "elevenlabs", "name": "ElevenLabs", "fields": [
+      {"id": "key", "label": {"hu": "API-kulcs", "en": "API key"}, "secret": true}]},
+    {"id": "azure", "name": "Azure Speech", "fields": [
+      {"id": "key", "label": {"hu": "API-kulcs", "en": "API key"}, "secret": true},
+      {"id": "region", "label": {"hu": "Régió", "en": "Region"}, "default": "westeurope"}]},
+    {"id": "google", "name": "Google Cloud TTS", "fields": [
+      {"id": "key", "label": {"hu": "API-kulcs", "en": "API key"}, "secret": true}]},
+    {"id": "xtts", "name": "XTTS", "fields": [
+      {"id": "url", "label": {"hu": "Szervercím", "en": "Server address"}, "default": "http://127.0.0.1:8020"},
+      {"id": "key", "label": {"hu": "Kulcs (nem kötelező)", "en": "Key (optional)"}, "secret": true}]},
+    {"id": "openai_compat",
+     "name": {"hu": "OpenAI-kompatibilis szerver", "en": "OpenAI-compatible server"}, "fields": [
+      {"id": "url", "label": {"hu": "Szervercím", "en": "Server address"}, "default": "http://127.0.0.1:8880"},
+      {"id": "key", "label": {"hu": "Kulcs (nem kötelező)", "en": "Key (optional)"}, "secret": true}]}
+  ],
   "actions": [
     {
       "id": "atlas",

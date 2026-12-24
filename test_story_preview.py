@@ -8,6 +8,7 @@ from PIL import Image
 
 from library import text
 from scan_tools import Page
+from story_batch_window import BookProofreading
 from story_book import Book
 from story_editor import Editor
 from story_markup import blocks, format_rows, inspect_block
@@ -91,6 +92,73 @@ class PreviewTests(unittest.TestCase):
         for job in self.app.tk.call("after", "info"):
             self.app.tk.call("after", "cancel", job)
         self.app.destroy()
+
+    def test_delete_other_page_keeps_draft_and_cancel_does_not_delete(self):
+        e = self.editor
+        self.entry.insert("end", "\nLapozz a 2-höz.")
+        self.app.update()
+        draft = e.contents()
+
+        def cancel(dialog):
+            self.assertEqual(dialog.rows.curselection(), (0,))
+            dialog.confirm()
+            self.assertFalse(dialog.result)
+            dialog.destroy()
+
+        def remove_second(dialog):
+            dialog.rows.selection_clear(0, "end")
+            dialog.update_count()
+            self.assertEqual(dialog.delete.cget("state"), "disabled")
+            dialog.rows.selection_set(1)
+            dialog.update_count()
+            dialog.delete.invoke()
+
+        with patch.object(e, "wait_window", side_effect=cancel) as wait, \
+                patch("story_editor.messagebox.askyesno", side_effect=[False, True]) as prompt:
+            e.delete_button.invoke()
+            self.assertEqual(prompt.call_args.kwargs["default"], "no")
+            self.assertEqual(self.book.pages(), [1, 2])
+            wait.side_effect = remove_second
+            e.delete_button.invoke()
+        self.assertEqual(self.book.pages(), [1])
+        self.assertEqual(e.contents(), draft)
+        self.assertTrue(e.changed())
+        self.assertNotIn("2", e.other_sections)
+        self.assertEqual(e.forward.cget("state"), "disabled")
+
+    def test_delete_current_then_all_and_import_again(self):
+        e = self.editor
+        e.busy = True
+        e.controls()
+        self.assertEqual(e.delete_button.cget("state"), "disabled")
+        e.busy = False
+        e.controls()
+        self.book.add(5, [Page(self.book.path.parent / "page.png")], ["# 5\nKikötő"])
+        e.reload(1)
+
+        def remove_all(dialog):
+            dialog.all_button.invoke()
+            self.assertEqual(dialog.rows.curselection(), (0, 1))
+            dialog.delete.invoke()
+
+        with patch("story_editor.messagebox.askyesno", return_value=True), \
+                patch.object(e, "wait_window", side_effect=lambda dialog: dialog.confirm()) as wait:
+            e.delete_button.invoke()
+            self.assertEqual(e.page, 2)
+            self.assertEqual(e.numbers, [2, 5])
+            wait.side_effect = remove_all
+            e.delete_button.invoke()
+        self.app.update()
+        self.assertIsNone(e.page)
+        self.assertIsNone(e.preview.image)
+        self.assertEqual(e.contents(), ("", False))
+        self.assertEqual(e.first.get(), "1")
+        self.assertEqual(e.delete_button.cget("state"), "disabled")
+        self.assertTrue((self.book.path.parent / "page.png").exists())
+        self.book.add(1, [Page(self.book.path.parent / "page.png")], ["# 1\nÚjrakezdés"])
+        e.reload(1)
+        self.assertEqual(e.delete_button.cget("state"), "normal")
+        self.assertIsNotNone(e.preview.image)
 
     def test_highlight_is_private_persistent_and_undoable(self):
         e = self.editor
@@ -185,6 +253,112 @@ class PreviewTests(unittest.TestCase):
         self.editor.load(2)
         self.assertIsNone(v.image)
         self.assertEqual(v.plus.cget("state"), "disabled")
+
+    def test_book_review_requires_consent_and_opens_cached_draft(self):
+        e = self.editor
+        answer = self.body.replace("Hibás", "Javított")
+
+        def inspect(dialog):
+            if isinstance(dialog, BookProofreading):
+                self.assertEqual(len(dialog.jobs), 1)
+                self.assertIn("USD", dialog.price.cget("text"))
+                initial = dialog.estimate
+                dialog.model_picker.set("gpt-5.4-mini")
+                dialog.update_price()
+                self.assertNotEqual(initial, dialog.estimate)
+                with patch("story_batch_window.messagebox.askyesno", side_effect=[False, True]) as confirm:
+                    dialog.start.invoke()
+                    self.assertFalse(dialog.running)
+                    self.assertEqual(confirm.call_args.kwargs["default"], "no")
+                    self.assertIn(dialog.estimate, confirm.call_args.args[1])
+                    self.assertIn("gpt-5.4-mini", confirm.call_args.args[1])
+                    dialog.start.invoke()
+                self.assertTrue(dialog.running)
+                self.assertEqual(dialog.model_picker.cget("state"), "disabled")
+                dialog.after(600, self.app.quit)
+                self.app.mainloop()
+                self.assertFalse(dialog.running)
+                self.assertEqual(len(dialog.results), 1)
+                self.assertIn("gpt-5.4-mini", dialog.rows.get(0))
+                self.assertEqual(dialog.save.cget("state"), "normal")
+                with patch("story_batch_window.messagebox.askyesno", return_value=False):
+                    dialog.save.invoke()
+                dialog.review.invoke()
+            else:
+                dialog.apply_button.invoke()
+
+        with patch("story_ai.proofread", return_value=(answer, [])) as api, \
+                patch.object(e, "wait_window", side_effect=inspect):
+            e.batch_button.invoke()
+        api.assert_called_once()
+        self.assertEqual(api.call_args.kwargs["model"], "gpt-5.4-mini")
+        self.assertEqual(e.ai_model.get(), "gpt-5.4-mini")
+        self.assertEqual(self.book.page(1)[2], self.body)
+        self.assertEqual(e.contents(), (answer, False))
+        with patch("story_editor.messagebox.askyesno", return_value=False), patch.object(e, "wait_window") as wait:
+            e.batch_button.invoke()
+            wait.assert_not_called()
+        self.assertEqual(e.contents(), (answer, False))
+
+    def test_ai_consent_and_scan_required(self):
+        e = self.editor
+        e.ai_model.set("gpt-4.1-mini")
+        with patch.object(e, "start_read") as start, \
+                patch("story_editor.messagebox.askyesno", side_effect=[False, True]) as confirm:
+            e.ai_button.invoke()
+            start.assert_not_called()
+            self.assertEqual(confirm.call_args.kwargs["default"], "no")
+            self.assertIn("USD", confirm.call_args.args[1])
+            self.assertIn("gpt-4.1-mini", confirm.call_args.args[1])
+            e.ai_button.invoke()
+            self.assertEqual(start.call_args.args[2:], ((1, self.body), (1, self.body)))
+            e.load(2)
+            self.assertEqual(e.ai_button.cget("state"), "disabled")
+            e.proofread()
+            start.assert_called_once()
+        e.load(1)
+        e.color_selection("mint")
+        with patch("story_editor.messagebox.showinfo") as note, patch.object(e, "start_read") as start:
+            e.proofread()
+            note.assert_called_once()
+            start.assert_not_called()
+
+    def test_ai_accept_is_undoable_and_never_auto_saves(self):
+        e = self.editor
+        e.checked.set(True)
+        suggestion = "# 1\nA. Első.\nO. Utolsó.\n(Lapozz az F12-höz)"
+        with patch.object(e, "wait_window", side_effect=lambda dialog: dialog.destroy()) as wait:
+            e.review_ai(1, "stale", suggestion, [])
+            wait.assert_not_called()
+            e.review_ai(1, self.body, suggestion, [])
+            self.assertEqual(e.contents(), (self.body, True))
+            wait.side_effect = lambda dialog: dialog.apply_button.invoke()
+            e.review_ai(1, self.body, suggestion, ["Bal: szám"])
+        self.app.update()
+        self.assertEqual(e.contents(), (suggestion, False))
+        self.assertEqual(self.book.page(1)[2], self.body)
+        self.assertEqual(e.blocks[-1].letter, "O")
+        e.undo()
+        self.assertEqual(e.contents()[0], self.body)
+
+    def test_ai_worker_only_receives_displayed_scan_and_current_text(self):
+        e = self.editor
+        self.app.geometry("800x520")
+        self.app.update()
+        self.assertTrue(e.ai_button.winfo_ismapped())
+        answer = self.body.replace("Hibás", "Javított")
+        with patch("story_editor.messagebox.askyesno", return_value=True), \
+                patch("story_ai.proofread", return_value=(answer, [])) as proofread, \
+                patch.object(e, "wait_window", side_effect=lambda dialog: dialog.apply_button.invoke()):
+            e.ai_button.invoke()
+            self.assertTrue(e.busy)
+            self.assertEqual(e.ai_button.cget("state"), "disabled")
+            self.app.after(400, self.app.quit)
+            self.app.mainloop()
+            self.assertFalse(e.busy)
+            proofread.assert_called_once_with(e.original, (1, self.body), e.cancel.is_set, model="gpt-5.4")
+            self.assertEqual(e.contents(), (answer, False))
+            self.assertEqual(self.book.page(1)[2], self.body)
 
     def test_replace_and_undo_preserves_blank_lines_and_saved_book(self):
         self.entry.tag_add("sel", "2.0", "4.0")

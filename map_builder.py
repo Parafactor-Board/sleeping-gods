@@ -1,6 +1,5 @@
 """Scan import dialog for the map manager. Offline by default."""
 
-import os
 import queue
 import threading
 from functools import partial
@@ -91,19 +90,10 @@ class Builder(ctk.CTkToplevel):
             fill="x", padx=16, pady=(4, 0))
         self.method = ctk.CTkOptionMenu(left, values=[OFFLINE, LOCAL, CLOUD], command=self.select_method)
         self.method.pack(fill="x", padx=16, pady=(0, 6))
-        self.key_label = ctk.CTkLabel(left, text="", anchor="w")
-        self.key_label.pack(fill="x", padx=16)
-        self.key = ctk.CTkEntry(left, show="•", exportselection=False)
-        self.key.pack(fill="x", padx=16, pady=(0, 4))
-        self.key_actions = ctk.CTkFrame(left, fg_color="transparent")
-        self.save_key_button = ctk.CTkButton(self.key_actions, width=135, text=text("Kulcs mentése", "Save key"),
-                                            command=self.save_key)
-        self.save_key_button.pack(side="left")
-        self.forget_button = ctk.CTkButton(self.key_actions, width=128, text=text("Kulcs törlése", "Forget key"),
-                                          fg_color="transparent", border_width=1, command=self.forget_key)
-        self.forget_button.pack(side="right")
         self.info = ctk.CTkLabel(left, text="", wraplength=268, justify="left", anchor="w")
         self.info.pack(fill="x", padx=16, pady=6)
+        # The key is entered in the launcher, which may happen while this window is open.
+        self.bind("<FocusIn>", lambda _: self.method_changed(self.method.get()))
         self.return_button = ctk.CTkButton(left, text=text("Vissza a térképekhez", "Back to maps"),
                                            command=self.close, fg_color="transparent", border_width=1)
         self.return_button.pack(side="bottom", fill="x", padx=16, pady=(0, 16))
@@ -152,17 +142,15 @@ class Builder(ctk.CTkToplevel):
         self.preview()
 
     def method_changed(self, mode):
-        self.key.configure(state="normal")
         if mode == CLOUD:
-            self.key_actions.pack(fill="x", padx=16, pady=4, before=self.info)
-            self.refresh_key()
-            self.key.focus_set()
-            return
-        self.key_actions.pack_forget()
-        self.key.delete(0, "end")
-        self.key.configure(state="disabled")
-        self.key_label.configure(text=text("OpenAI API-kulcs · csak felhős AI-hoz", "OpenAI API key · cloud AI only"))
-        if mode == LOCAL:
+            if key_store.load():
+                note = text("OpenAI API-kulcs: megadva.", "OpenAI API key: set.")
+            else:
+                note = text("OpenAI API-kulcs: nincs megadva. Add meg {}.",
+                            "OpenAI API key: not set. Enter it {}.").format(key_store.WHERE)
+            note += text(" A képküldés jóváhagyást kér és díjköteles lehet.",
+                         " Uploads require confirmation and may incur charges.")
+        elif mode == LOCAL:
             note = text("Helyi Stable Diffusion WebUI és modell szükséges (127.0.0.1:7860, --api). "
                         "Ellenőrizd a számokat az eredetin.", "Requires local Stable Diffusion WebUI and model "
                         "(127.0.0.1:7860, --api). Check numbers against the scan.")
@@ -170,58 +158,6 @@ class Builder(ctk.CTkToplevel):
             note = text("Offline, AI nélkül. Javítja a színeket és az élességet. A számok és a feliratok megmaradnak.",
                         "Offline, without AI. Improves colours and clarity while retaining numbers and labels.")
         self.info.configure(text=note)
-
-    def refresh_key(self):
-        label = text("OpenAI API-kulcs", "OpenAI API key")
-        try:
-            saved = bool(key_store.load())
-        except OSError:
-            saved = False
-            self.save_key_button.configure(state="disabled")
-            note = text("A Windows kulcstára nem elérhető. A kulcsot kézzel is megadhatod.",
-                        "Windows Credential Manager unavailable. Enter a key manually.")
-        else:
-            self.save_key_button.configure(state="normal")
-            if saved:
-                label += text(" · mentve a Windowsban", " · saved in Windows")
-                note = text("Üres mezőnél a mentett kulcsot használjuk.", "Leave blank to use the saved key.")
-            elif os.environ.get("OPENAI_API_KEY", "").strip():
-                note = text("Üres mezőnél az OPENAI_API_KEY érvényes.", "Leave blank to use OPENAI_API_KEY.")
-            else:
-                note = text("A mentés opcionális, a Windows kulcstárába történik.",
-                            "Optionally save your key in Windows Credential Manager.")
-        self.key_label.configure(text=label)
-        self.forget_button.configure(state="normal" if saved else "disabled")
-        self.info.configure(text=note + text(" A képküldés jóváhagyást kér és díjköteles lehet.",
-                                             " Uploads require confirmation and may incur charges."))
-
-    def save_key(self):
-        try:
-            key_store.save(self.key.get().strip())
-        except ValueError:
-            messagebox.showerror(self.title(), text("Illeszd be az API-kulcsot szóközök nélkül.",
-                                                    "Paste the API key without spaces."), parent=self)
-            self.key.focus_set()
-            return
-        except OSError:
-            messagebox.showerror(self.title(), text("A Windows nem tudta menteni a kulcsot.",
-                                                    "Windows could not save the key."), parent=self)
-            return
-        self.key.delete(0, "end")
-        self.refresh_key()
-
-    def forget_key(self):
-        if not messagebox.askyesno(self.title(), text("Törlöd a mentett OpenAI-kulcsot a Windows kulcstárából?",
-                                                      "Remove the saved OpenAI key from Windows Credential Manager?"),
-                                   default="no", parent=self):
-            return
-        try:
-            key_store.forget()
-        except OSError:
-            messagebox.showerror(self.title(), text("A Windows nem tudta törölni a kulcsot.",
-                                                    "Windows could not remove the key."), parent=self)
-            return
-        self.refresh_key()
 
     def arrange_scans(self):
         dialog = ScanOrder(self, self.pages, self.split.get())
@@ -405,17 +341,11 @@ class Builder(ctk.CTkToplevel):
         mode = self.method.get()
         transform = enhance
         if mode == CLOUD:
-            key = self.key.get().strip()
+            key = key_store.load()
             if not key:
-                try:
-                    key = key_store.load()
-                except OSError:
-                    pass
-                key = key or os.environ.get("OPENAI_API_KEY", "").strip()
-            if not key or not key.isascii() or not key.isprintable() or " " in key:
-                messagebox.showerror(self.title(), text("Adj meg egy OpenAI API-kulcsot.", "Enter an OpenAI API key."),
+                messagebox.showerror(self.title(), text("Add meg az OpenAI API-kulcsot {}.",
+                                                        "Enter an OpenAI API key {}.").format(key_store.WHERE),
                                      parent=self)
-                self.key.focus_set()
                 return
             spines = sum(len(batch) == 2 for _, batch in jobs) if self.trim.get() else 0
             if spines and spines < len(jobs):
@@ -432,7 +362,6 @@ class Builder(ctk.CTkToplevel):
                 " Charges may apply. Do you have permission and consent to upload?")
             if not messagebox.askyesno(self.title(), question, default="no", parent=self):
                 return
-            self.key.delete(0, "end")
             transform = partial(openai_edit, key=key)
         elif mode == LOCAL:
             transform = local_ai
@@ -441,7 +370,7 @@ class Builder(ctk.CTkToplevel):
         for _, entry in self.number_fields:
             entry.configure(state="disabled")
         for widget in (self.two_pass, self.join, self.crop, self.browse, self.return_button, self.arrange, self.method, self.start,
-                       self.fill_button, self.key, self.back, self.forward, self.save_key_button, self.forget_button):
+                       self.fill_button, self.back, self.forward):
             widget.configure(state="disabled")
         self.run_button.configure(text=text("Leállítás", "Stop"))
         self.progress.set(0)

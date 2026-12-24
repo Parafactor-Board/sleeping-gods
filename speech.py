@@ -4,7 +4,6 @@ import base64
 import http.client
 import io
 import json
-import os
 import re
 import ssl
 import subprocess
@@ -36,13 +35,16 @@ CUSTOM = {"xtts", "openai_compat"}
 DEFAULTS = {
     "windows": {},
     "piper": {"models_dir": ""},
-    "xtts": {"url": "http://127.0.0.1:8020", "voice": "narrator"},
-    "openai_compat": {"url": "http://127.0.0.1:8880", "model": "kokoro"},
+    "xtts": {"voice": "narrator"},
+    "openai_compat": {"model": "kokoro"},
     "openai": {"model": "gpt-4o-mini-tts", "voice": "nova"},
     "elevenlabs": {"model": "eleven_multilingual_v2"},
-    "azure": {"region": "westeurope", "voice": "hu-HU-NoemiNeural"},
+    "azure": {"voice": "hu-HU-NoemiNeural"},
     "google": {"voice": "hu-HU-Standard-A"},
 }
+# Used while the launcher's store has no value; plugin.json shows the same defaults in the Services window.
+ADDRESSES = {"xtts": "http://127.0.0.1:8020", "openai_compat": "http://127.0.0.1:8880"}
+REGION = "westeurope"
 OPENAI_VOICES = "alloy ash ballad coral echo fable nova onyx sage shimmer verse marin cedar".split()
 SAMPLE = "A fedélzeten álltok. Az őrszem felkiált:\n– Szigetet látok a ködben!"
 REPLY_SAMPLE = SAMPLE + "\n– Forduljunk a part felé!"
@@ -53,23 +55,16 @@ class VoiceError(ValueError):
 
 
 def profile(engine, values):
-    """Explicit allowlist: a typed key never belongs in the settings file."""
+    """Explicit allowlist: keys, addresses and regions belong to the launcher, not to the settings file."""
     defaults = {"voice": "", "dialogue_voice": "", "reply_voice": "", **DEFAULTS[engine]}
     cfg = {k: str(values.get(k, v)).strip() or v for k, v in defaults.items()}
     cfg["speed"] = round(max(.7, min(1.2, float(values.get("speed", 1)))), 2)
-    if engine in CUSTOM:
-        cfg["url"] = cfg["url"].rstrip("/")
-        url = urlsplit(cfg["url"])
-        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
-                or url.query or url.fragment or any(c.isspace() for c in cfg["url"])):
-            raise ValueError(text("Adj meg HTTP(S) szervercímet kulcs és paraméterek nélkül.",
-                                  "Enter an HTTP(S) server URL without credentials or parameters."))
-        if url.port == 0:
-            raise ValueError(text("Hibás port.", "Invalid port."))
-    if engine == "azure" and not re.fullmatch("[a-z0-9-]+", cfg["region"]):
-        raise ValueError(text("Hibás Azure-régió.", "Invalid Azure region."))
     if engine not in LOCAL:
         cfg["consent"] = values.get("consent") is True
+    if engine in CUSTOM:
+        # The server the consent was given for. Earlier versions kept the address here, as "url".
+        endpoint = values.get("endpoint", values.get("url"))
+        cfg["endpoint"] = endpoint.rstrip("/") if cfg["consent"] and isinstance(endpoint, str) else ""
     return cfg
 
 
@@ -113,34 +108,64 @@ class Profiles:
             Path(f.name).unlink(missing_ok=True)
 
 
-def credential(engine, cfg):
-    if engine == "openai":
-        return key_store.TARGET
-    return f"ParaFactor Board/sleeping-gods/TTS/{engine}/" + cfg.get("url", "")
+def address(engine):
+    """Where a self-hosted engine listens. The key goes there too, so a hand-edited store gets the launcher's rules."""
+    found = key_store.value(engine, "url", ADDRESSES[engine]).rstrip("/")
+    try:
+        url = urlsplit(found)
+        valid = (url.scheme in ("http", "https") and url.hostname and url.username is None
+                 and not url.query and not url.fragment and url.port != 0 and not any(c.isspace() for c in found))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise VoiceError(text("Hibás a hangszerver címe. Javítsd {}.",
+                              "Invalid speech server address. Correct it {}.").format(key_store.WHERE))
+    return found
+
+
+def region():
+    found = key_store.value("azure", "region", REGION)
+    if not re.fullmatch("[a-z0-9-]+", found):
+        raise VoiceError(text("Hibás Azure-régió. Javítsd {}.",
+                              "Invalid Azure region. Correct it {}.").format(key_store.WHERE))
+    return found
+
+
+def target(engine, cfg):
+    """The profile with where it connects. Only for the request: the address and region are not this plugin's settings."""
+    if engine in CUSTOM:
+        return {**cfg, "url": address(engine)}
+    return {**cfg, "region": region()} if engine == "azure" else cfg
+
+
+def permitted(engine, cfg):
+    """Consent is for one server, so a changed address has to be approved again."""
+    if engine in LOCAL:
+        return True
+    if cfg.get("consent") is not True:
+        return False
+    try:
+        return engine not in CUSTOM or cfg.get("endpoint") == address(engine)
+    except ValueError:
+        return False
 
 
 def check_consent(engine, cfg):
-    if engine not in LOCAL and cfg.get("consent") is not True:
+    """cfg is target(): the text and the key only go to the server the consent names."""
+    if engine in LOCAL:
+        return
+    if cfg.get("consent") is not True or engine in CUSTOM and cfg.get("endpoint") != cfg.get("url"):
         raise VoiceError(text("A szövegküldéshez engedély szükséges a Hangok ablakban.",
                               "Allow sending text in the Voices dialog first."))
 
 
-def api_key(engine, cfg, supplied=""):
+def api_key(engine, cfg):
     if engine in LOCAL:
         return ""
     check_consent(engine, cfg)
-    key = supplied.strip()
-    if not key:
-        try:
-            key = key_store.load(credential(engine, cfg))
-        except OSError:
-            pass
-    if engine == "openai" and not key:
-        key = os.environ.get("OPENAI_API_KEY", "").strip()
+    key = key_store.load(engine)
     if not key and engine not in CUSTOM:
-        raise VoiceError(text("Hiányzó API-kulcs.", "Missing API key."))
-    if key and (not key.isascii() or not key.isprintable() or " " in key):
-        raise VoiceError(text("Érvénytelen API-kulcs.", "Invalid API key."))
+        raise VoiceError(text("Hiányzó API-kulcs. Add meg {}.", "Missing API key. Enter it {}.").format(key_store.WHERE))
     return key
 
 
@@ -210,7 +235,7 @@ def request(engine, cfg, key, path, payload=None, *, timeout=None):
         return data
 
 
-def voices(engine, cfg, supplied=""):
+def voices(engine, cfg):
     if engine == "windows":
         from story_ocr import windows
         with windows("voices") as proc:
@@ -224,7 +249,8 @@ def voices(engine, cfg, supplied=""):
         return list(piper_models(cfg))
     if engine == "openai":
         return OPENAI_VOICES
-    key = api_key(engine, cfg, supplied)
+    cfg = target(engine, cfg)
+    key = api_key(engine, cfg)
     path = {"xtts": "/health", "openai_compat": "/v1/audio/voices", "elevenlabs": "/v1/voices",
             "azure": "/cognitiveservices/voices/list", "google": "/v1/voices?languageCode=hu-HU"}[engine]
     data = json.loads(request(engine, cfg, key, path))
@@ -318,7 +344,7 @@ def segments(message, cfg):
     # A wrapped attribution ("– kérdezi ...") is part of the preceding turn.
     message = re.sub(r"(?<=[?!…])\n(?=[–—-]\s+[a-záéíóöőúüű])", " ", message)
     # OCR uses a hyphen for most printed dashes and wraps long lines mid-sentence.
-    breaks = r"(?<=[.!?…:])\n+|\n+(?=[–—-]\s+[A-ZÁÉÍÓÖŐÚÜŰ]|[A-F]\.\s)|(?<=:)[ \t]+(?=[–—-]\s)"
+    breaks = r"(?<=[.!?…:])\n+|\n+(?=[–—-]\s+[A-ZÁÉÍÓÖŐÚÜŰ]|[A-O]\.\s)|(?<=:)[ \t]+(?=[–—-]\s)"
     # Only a new dash-led turn changes speaker. Quoted text and intervening
     # narration do not consume a turn. Every new passage starts with speaker one.
     speaker, next_speaker = dialogue, reply
@@ -349,7 +375,7 @@ def utterances(engine, cfg, message):
             if end > limit:
                 window = rest[:limit+1]
                 # Don't cut numeric section IDs or leave an A./B. choice label on its own.
-                stops = list(re.finditer(r"(?<!\b[A-F]\.)(?<=[.!?…])\s+", window))
+                stops = list(re.finditer(r"(?<!\b[A-O]\.)(?<=[.!?…])\s+", window))
                 if not stops:
                     stops = list(re.finditer(r"(?<=[,;:])\s+", window))
                 end = stops[-1].start() if stops else window.rfind(" ")
@@ -360,13 +386,14 @@ def utterances(engine, cfg, message):
             limit = 200 if engine == "xtts" else 450
 
 
-def start(engine, cfg, message, supplied=""):
+def start(engine, cfg, message):
     """The reader can stop an in-flight request or playback by closing this child."""
     cfg = profile(engine, cfg)
     if engine == "windows":
         from story_ocr import speak
         return speak(list(utterances(engine, cfg, message)), speed=cfg["speed"])
-    key = api_key(engine, cfg, supplied)
+    cfg = target(engine, cfg)
+    key = api_key(engine, cfg)
     if engine != "piper" and not cfg["voice"]:
         raise ValueError(text("Válassz hangot.", "Choose a voice."))
     proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve())], stdin=subprocess.PIPE,

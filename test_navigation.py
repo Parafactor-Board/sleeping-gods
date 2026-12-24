@@ -7,8 +7,9 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw
 
 from atlas import Atlas, read_settings
+from library import spread_indices
 from map_locations import Location, circles, read_labels
-from navigation import sea_route
+from navigation import crossing, sea_route
 from scan_tools import Page
 from ship_model import bearing, ship_image, steam
 from story_book import Book
@@ -47,6 +48,76 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(route[0], (.1, .5))
         self.assertEqual(route[-1], (.9, .5))
         self.assertFalse(any(.42 < x < .58 and .38 < y < .62 for x, y in route))
+
+    def test_crossing_uses_neighbors_not_file_order_or_missing_halves(self):
+        pages = ["05.jpg", "16-17.jpg", "02.jpg", "04.jpg", "18-19.jpg", "03.jpg"]
+        path = crossing(pages, spread_indices(pages), 4, 0)
+        self.assertEqual([tile[3] for tile in path], [(4,), (1,), (2, 5), (3, 0)])
+        self.assertEqual(crossing(pages, spread_indices(pages), 5, 2), [])
+        for missing in ("16-17.jpg", "03.jpg", "04.jpg"):
+            rest = [p for p in pages if p != missing]
+            self.assertEqual(crossing(rest, spread_indices(rest), rest.index("18-19.jpg"), 0), [])
+
+    def test_four_spread_crossing_zoom_trail_arrival_and_interruption(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, KERET_ROOT=folder, KERET_TABLE_SCREEN="{}"):
+            root = Path(folder)
+            maps = root / "maps"
+            maps.mkdir()
+            for name in ("02", "03", "04", "05", "16-17", "18-19"):
+                size = (640 if "-" in name else 320, 340)
+                Image.new("RGB", size, "#2789a0").save(maps / f"{name}.png")
+            app = Atlas(root / "settings.json")
+            try:
+                app.update()
+                helm = app.helm
+                helm.index = {"157": [(app.pages[5], .55, .74)], "176": [(app.pages[3], .83, .56)]}
+                app.rotate(1)
+                self.assertEqual(helm.sail("157"), "")
+                app.focus_ship(2.2)
+                app.update_idletasks()
+                self.assertEqual(helm.sail("176"), "")
+                app.update_idletasks()
+                chart = helm.chart
+                self.assertIsNotNone(chart)
+                self.assertLess(chart.phase, 0)
+                self.assertAlmostEqual(chart.route[0][0], .55/2)
+                self.assertAlmostEqual(chart.route[0][1], .74/3)
+                self.assertAlmostEqual(chart.route[-1][0], .5 + (.5+.83/2)/2)
+                self.assertAlmostEqual(chart.route[-1][1], (2+.56)/3)
+                cells = {(int(x*2), int(y*3)) for x, y in chart.route}
+                self.assertEqual(cells, {(0, 0), (0, 1), (0, 2), (1, 2)})
+                self.assertEqual(read_settings(app.settings)[1:], (2, [3, .83, .56], 1))
+
+                def advance(seconds):
+                    app.after_cancel(helm.timer)
+                    with patch("navigation.time.monotonic", return_value=helm.started + seconds):
+                        helm.tick()
+                    app.update_idletasks()
+
+                advance(3)
+                self.assertEqual(chart.phase, 0)
+                self.assertGreater(len(helm.trail), 2)
+                self.assertTrue(app.canvas.find_withtag("ship"))
+                self.assertTrue(app.preview.find_withtag("ship"))
+                advance(12)
+                self.assertIsNone(helm.chart)
+                self.assertIsNone(helm.timer)
+                self.assertAlmostEqual(app.zoom, 2.2)
+                self.assertEqual(app.ship, [3, .83, .56])
+                self.assertEqual(helm.sail("157"), "")
+                self.assertIsNotNone(helm.chart)
+                app.rotate(1)
+                self.assertIsNone(helm.chart)
+                self.assertIsNone(helm.timer)
+                self.assertEqual(app.ship_point(), (.55, .74))
+                with patch("navigation.chart_tile", side_effect=OSError):
+                    self.assertEqual(helm.sail("176"), "")
+                self.assertIsNone(helm.chart)
+                self.assertEqual(helm.route[-1], app.ship_point())
+            finally:
+                for job in app.tk.call("after", "info"):
+                    app.tk.call("after", "cancel", job)
+                app.destroy()
 
     def test_ship_keypad_controls_map_and_story_jump_does_not(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, KERET_ROOT=folder, KERET_TABLE_SCREEN="{}"):
